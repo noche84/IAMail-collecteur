@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.24.0"
+VERSION = "1.23.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -796,29 +796,9 @@ def repondu_apres(row, idx):
 
 def _collecteur(cfg):
     """Collecteur configuré : 'thunderbird' (défaut, lit le mbox), 'outlook' (COM,
-    Windows), 'applemail' (Apple Events, macOS) ou 'imap' (connexion directe au serveur,
-    sans logiciel de mail sur le poste)."""
+    Windows) ou 'applemail' (Apple Events, macOS)."""
     c = (cfg.get("collecteur") or "thunderbird").lower().replace(" ", "").replace("-", "")
-    return {"mail": "applemail", "applemail": "applemail", "mailmac": "applemail",
-            "imapdirect": "imap"}.get(c, c)
-
-
-def _releve_imap(cfg, cx, imap, args):
-    """Relève IMAP (lecture seule sur le serveur) puis index des Envoyés."""
-    print(f"[{NOM}] IMAP : relève de {imap.parametres(cfg)['adresse'] or 'la boîte'} "
-          f"(lecture seule : rien n'est marqué lu sur le serveur)…")
-    try:
-        faits, doublons = imap.relever(cfg, cx, sys.modules[__name__],
-                                       limite=args.limite)
-    except imap.ImapErreur as e:
-        raise SystemExit(f"IMAP : {e}")
-    print(f"[{NOM}] IMAP : {faits} nouveau(x), {doublons} déjà connu(s).")
-    try:
-        n = imap.relever_envoyes(cfg, cx, sys.modules[__name__])
-        if n:
-            print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
-    except Exception as e:
-        print(f"[{NOM}] Envoyés IMAP illisibles : {e}", file=sys.stderr)
+    return {"mail": "applemail", "applemail": "applemail", "mailmac": "applemail"}.get(c, c)
 
 
 def cmd_import(args):
@@ -840,16 +820,6 @@ def cmd_import(args):
                     print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
             except Exception as e:
                 print(f"[{NOM}] Envoyés Outlook illisibles : {e}", file=sys.stderr)
-            return
-        if _collecteur(cfg) == "imap":
-            import collecteur_imap as imap
-            if not _VERROU_IMAP.acquire(blocking=False):
-                print(f"[{NOM}] IMAP : une relève est déjà en cours.")
-                return
-            try:
-                _releve_imap(cfg, cx, imap, args)
-            finally:
-                _VERROU_IMAP.release()
             return
         if _collecteur(cfg) == "applemail":
             import collecteur_applemail as applemail
@@ -2609,293 +2579,6 @@ def cmd_brief(args):
 
 
 # ----------------------------------------------------------------------------
-# Débriefing de retour d'absence — « ce qui s'est passé depuis le … »
-# ----------------------------------------------------------------------------
-SECTIONS_DEBRIEF = [
-    ("a_faire", "Encore à faire"),
-    ("echeance_passee", "Échéance passée pendant ton absence — vérifier si quelqu'un s'en est chargé"),
-    ("agenda", "À venir dans ton agenda"),
-    ("questions", "L'IA a besoin d'une précision"),
-    ("info", "Pour info — ce qui s'est passé"),
-    ("regle", "Déjà réglé — tu as répondu"),
-]
-
-
-def _depuis_iso(depuis):
-    """'AAAA-MM-JJ' (ou ISO) → ISO UTC du début de ce jour (heure locale)."""
-    d = datetime.strptime(str(depuis)[:10], "%Y-%m-%d")
-    return d.astimezone(timezone.utc).isoformat() if d.tzinfo else \
-        d.replace(tzinfo=datetime.now().astimezone().tzinfo).astimezone(timezone.utc).isoformat()
-
-
-def elements_debrief(cx, cfg, depuis, aujourdhui=None):
-    """Matière du débriefing de retour d'absence, regroupée par CONVERSATION.
-
-    Une conversation = les messages reçus du même fil depuis 'depuis'. On garde son état
-    le plus récent (le dernier message dit où en est l'affaire), et :
-    - réglé : l'utilisateur a répondu après le dernier message (dossier Envoyés) ;
-    - à faire / échéance passée : une action est attendue (jugement IA, ou à défaut tri
-      par les règles « à moi » / important) ;
-    - agenda : un événement annoncé à partir d'aujourd'hui ;
-    - pour info : le reste. Jamais la masse non importante ni les suspects (comptés)."""
-    auj = aujourdhui or datetime.now().strftime("%Y-%m-%d")
-    plancher = _depuis_iso(depuis)
-    cols = ["message_id", "de_adresse", "sujet", "date_mail", "ia_source", "ia_urgence",
-            "ia_echeance", "ia_action", "ia_tache", "ia_resume", "ia_question",
-            "ia_categorie", "ia_extensions", "urgence", "pour_moi", "important", "suspect",
-            "etat", "non_lu", "bulk", "fichier_eml"]
-    rows = [dict(zip(cols, r)) for r in cx.execute(
-        "SELECT " + ", ".join(cols) + " FROM messages WHERE categorie IS NOT NULL "
-        "AND date_mail >= ? ORDER BY date_mail", (plancher,)).fetchall()]
-    envois = index_envoyes(cx)
-    n_masse, n_suspects, n_total = 0, 0, len(rows)
-    fils = {}
-    for m in rows:
-        juge = _juge_par_ia(m["ia_source"]) and bool(m["ia_urgence"])
-        if m["suspect"] == 1 or (juge and m["ia_categorie"] == "hameconnage"):
-            n_suspects += 1
-            continue
-        if m["bulk"] == 1 and m["important"] != 1 and not juge:
-            n_masse += 1
-            continue
-        if juge and m["ia_categorie"] in ("newsletter", "spam", "reponse_auto", "prospection") \
-                and not m["ia_action"]:
-            n_masse += 1
-            continue
-        m["juge"] = juge
-        cle = _sujet_fil(m["sujet"]) or m["message_id"]
-        fils.setdefault(cle, []).append(m)
-
-    sections = {k: [] for k, _ in SECTIONS_DEBRIEF}
-    n_juges = 0
-    for cle, msgs in fils.items():
-        dernier = msgs[-1]
-        juges = [m for m in msgs if m["juge"]]
-        n_juges += len(juges)
-        ref = juges[-1] if juges else dernier
-        exts = [_ext_json(m["ia_extensions"]) for m in juges]
-
-        def a_action(m):
-            if m["juge"]:
-                return bool(m["ia_action"]) and _ext_json(m["ia_extensions"]).get("concerne") != "autre"
-            return m["pour_moi"] == 1 or m["important"] == 1
-        action = any(a_action(m) for m in msgs)
-        urg = [(m["ia_urgence"] if m["juge"] else (m["urgence"] or "normale")) for m in msgs]
-        urgence = min(urg, key=lambda u: NIVEAU_RANG.get(u, 2))
-        eches = [m["ia_echeance"] for m in juges if m["ia_echeance"] not in (None, "", "aucune")]
-        echeance = eches[-1] if eches else None
-        taches = [m["ia_tache"] for m in juges if m["ia_tache"] and a_action(m)]
-        evts = [e.get("evenement") for e in exts
-                if isinstance(e.get("evenement"), dict) and not e["evenement"].get("annule")
-                and (e["evenement"].get("date") or "") >= auj]
-        noms = []
-        for m in msgs:
-            n = _nom_affiche(m["de_adresse"])
-            if n not in noms:
-                noms.append(n)
-        rep = repondu_apres({"sujet": dernier["sujet"], "de_adresse": dernier["de_adresse"],
-                             "date_mail": dernier["date_mail"]}, envois)
-        d = _local(_dt_message(dernier["date_mail"]))
-        e = {
-            "id": dernier["message_id"], "sujet": _sujet_court(dernier["sujet"] or "(sans objet)"),
-            "qui": noms[:4], "n": len(msgs), "date": d.strftime("%d/%m") if d else "",
-            "date_iso": dernier["date_mail"] or "", "urgence": urgence,
-            "resume": ref["ia_resume"] if ref["juge"] else None,
-            "tache": taches[-1] if taches else None, "echeance": echeance,
-            "question": ref["ia_question"] if ref["juge"] else None,
-            "juge": bool(juges), "traite": all(m["etat"] == "traite" for m in msgs),
-            "non_lus": sum(1 for m in msgs if m["non_lu"] == 1),
-            "repondu": (_local(_dt_message(rep)).strftime("%d/%m") if rep else None),
-            "fichier_eml": dernier["fichier_eml"],
-        }
-        for ev in evts:
-            sections["agenda"].append({**e, "evenement": ev})
-        if e["question"] and not rep:
-            sections["questions"].append(e)
-        if rep or e["traite"]:
-            sections["regle"].append(e)
-        elif action and echeance and echeance < auj:
-            sections["echeance_passee"].append(e)
-        elif action:
-            sections["a_faire"].append(e)
-        else:
-            sections["info"].append(e)
-
-    # Tris stables : le plus récent d'abord, puis le plus urgent (et l'échéance la plus
-    # proche) devant.
-    for k in ("a_faire", "echeance_passee", "questions", "info", "regle"):
-        sections[k].sort(key=lambda e: e["date_iso"], reverse=True)
-    for k in ("a_faire", "echeance_passee", "questions"):
-        sections[k].sort(key=lambda e: (NIVEAU_RANG.get(e["urgence"], 2),
-                                        e["echeance"] or "9999-99-99"))
-    sections["info"].sort(key=lambda e: NIVEAU_RANG.get(e["urgence"], 2))
-    sections["agenda"].sort(key=lambda e: (e["evenement"].get("date") or "",
-                                           e["evenement"].get("heure") or "99:99"))
-    # Qui a le plus écrit pendant l'absence (hors masse) : une vue d'ensemble rapide.
-    compte = {}
-    for msgs in fils.values():
-        for m in msgs:
-            n = _nom_affiche(m["de_adresse"])
-            compte[n] = compte.get(n, 0) + 1
-    top = sorted(compte.items(), key=lambda x: -x[1])[:8]
-    a_juger = sum(1 for msgs in fils.values() for m in msgs if not m["juge"])
-    return {"depuis": str(depuis)[:10], "aujourdhui": auj, "sections": sections,
-            "chiffres": {"messages": n_total, "conversations": len(fils), "masse": n_masse,
-                         "suspects": n_suspects, "a_juger": a_juger, "juges": n_juges},
-            "expediteurs": top}
-
-
-def _ligne_debrief(e, avec_resume=True):
-    t = f"{e['sujet']} — {', '.join(e['qui'])}"
-    if e["n"] > 1:
-        t += f" ({e['n']} messages)"
-    t += f", dernier le {e['date']}"
-    out = [t]
-    if e.get("evenement"):
-        ev = e["evenement"]
-        out.append(f"📅 {ev.get('date', '')}{(' à ' + ev['heure']) if ev.get('heure') else ''}"
-                   + (f" — {ev['lieu']}" if ev.get("lieu") else ""))
-    if e["tache"]:
-        out.append(f"→ {e['tache']}")
-    if e["echeance"]:
-        out.append(f"échéance {e['echeance']}")
-    if avec_resume and e["resume"]:
-        out.append(e["resume"])
-    if e.get("question"):
-        out.append(f"❓ {e['question']}")
-    if e["repondu"]:
-        out.append(f"tu as répondu le {e['repondu']}")
-    if not e["juge"]:
-        out.append("(pas encore jugé par l'IA : classé par les règles)")
-    return out
-
-
-def debrief_markdown(d, synthese=None, maxi_info=40):
-    """Débriefing en Markdown (fichier à garder, à imprimer, à relire au bureau)."""
-    c = d["chiffres"]
-    L = [f"# Débriefing — depuis le {d['depuis']}", "",
-         f"{c['messages']} messages reçus, {c['conversations']} conversations ; "
-         f"{c['masse']} newsletters et publicités mises de côté, "
-         f"{c['suspects']} message(s) suspect(s) écartés."]
-    if c["a_juger"]:
-        L.append(f"⚠ {c['a_juger']} message(s) pas encore jugés par l'IA : "
-                 f"lance « analyser-ia --jours N » pour un débriefing complet.")
-    if synthese:
-        L += ["", "## Vue d'ensemble", "", synthese]
-    for cle, titre in SECTIONS_DEBRIEF:
-        items = d["sections"][cle]
-        if not items:
-            continue
-        L += ["", f"## {titre} ({len(items)})", ""]
-        lim = maxi_info if cle in ("info", "regle") else None
-        for e in items[:lim]:
-            lignes = _ligne_debrief(e, avec_resume=cle != "regle")
-            L.append(f"- **[{e['urgence']}]** {lignes[0]}")
-            L += [f"  - {x}" for x in lignes[1:]]
-        if lim and len(items) > lim:
-            L.append(f"- … et {len(items) - lim} autre(s) (voir le cockpit)")
-    if d["expediteurs"]:
-        L += ["", "## Qui a le plus écrit", "",
-              ", ".join(f"{n} ({k})" for n, k in d["expediteurs"])]
-    return "\n".join(L) + "\n"
-
-
-PROMPT_DEBRIEF = """Tu prépares le retour d'absence de {utilisateur_ou_quelquun}.
-Ses mails depuis le {depuis} ont déjà été triés : tu reçois, par conversation, le résumé,
-la tâche et l'échéance établis pour chacun. Écris en français une VUE D'ENSEMBLE de 8 à 15
-lignes, en texte simple (pas de titres ni de listes à puces) :
-1. ce qui l'attend en priorité à son retour (les affaires urgentes ou qui le visent),
-2. les échéances dépassées pendant son absence qu'il devra vérifier,
-3. les grands sujets et ce qui s'est passé, en une ou deux phrases.
-N'invente rien : appuie-toi uniquement sur les éléments fournis. Cite les personnes par
-leur nom. Réponds en JSON : {{"synthese": "…"}}"""
-
-
-def entree_debrief_ia(d, maxi=60):
-    L = [f"DATE DU JOUR : {d['aujourdhui']} — ABSENCE DEPUIS : {d['depuis']}"]
-    for cle, titre in SECTIONS_DEBRIEF:
-        if cle in ("regle", "questions"):
-            continue
-        items = d["sections"][cle][:maxi]
-        if not items:
-            continue
-        L += ["", f"[{titre.upper()}]"]
-        for e in items:
-            if not e["juge"]:
-                continue
-            L.append(" | ".join(x for x in [
-                e["sujet"], ", ".join(e["qui"]), f"urgence {e['urgence']}",
-                f"tâche : {e['tache']}" if e["tache"] else "",
-                f"échéance : {e['echeance']}" if e["echeance"] else "",
-                (f"événement : {e['evenement'].get('date')}" if e.get("evenement") else ""),
-                e["resume"] or ""] if x))
-    return "\n".join(L)
-
-
-def rediger_debrief_ia(cfg, d):
-    """Vue d'ensemble rédigée par l'IA (un seul appel ; seuls des résumés déjà produits
-    partent chez le fournisseur). None si pas d'IA ou réponse inutilisable."""
-    cfg_ia = _config_ia(cfg)
-    if cfg_ia.get("fournisseur", "mock") == "mock" or not cfg_ia.get("cle"):
-        return None
-    u = cfg.get("utilisateur") or {}
-    qui = (u.get("nom") or "la personne") + (f", {u['fonction']}" if u.get("fonction") else "")
-    systeme = PROMPT_DEBRIEF.format(utilisateur_ou_quelquun=qui, depuis=d["depuis"])
-    try:
-        res = _extraire_json(appeler_mistral(cfg_ia, systeme, entree_debrief_ia(d),
-                                             modele=cfg_ia.get("modele_topo") or None,
-                                             temperature=0.2))
-        t = (res.get("synthese") if isinstance(res, dict) else "") or ""
-        t = t.strip()
-        return t if 40 <= len(t) <= 6000 else None
-    except Exception as e:
-        print(f"[{NOM}] vue d'ensemble IA indisponible ({e}).", file=sys.stderr)
-        return None
-
-
-def cmd_imap_tester(args):
-    import collecteur_imap as imap
-    cfg = charger_config(args.config)
-    r = imap.tester(cfg.get("imap") or {})
-    if not r["ok"]:
-        raise SystemExit(f"IMAP : {r['erreur']}")
-    print(f"[{NOM}] connexion réussie — {len(r['dossiers'])} dossier(s) ; Envoyés : "
-          f"{r['envoyes'] or 'introuvable'} ; {r['n_inbox']} message(s) dans la boîte de "
-          f"réception sur la fenêtre de {r['jours'] or 'toute la'} jour(s).")
-    for nom in r["dossiers"]:
-        print("   ", nom)
-
-
-def cmd_debrief(args):
-    """Débriefing de retour d'absence : Markdown à l'écran + fichier dans l'archive."""
-    cfg = charger_config(args.config)
-    charger_moteur(cfg)
-    cx = connexion(cfg["base_sqlite"])
-    _assurer_colonnes(cx)
-    try:
-        depuis = args.depuis or (datetime.now() - timedelta(days=args.jours)).strftime("%Y-%m-%d")
-        try:
-            d = elements_debrief(cx, cfg, depuis)
-        except ValueError:
-            raise SystemExit("Date attendue au format AAAA-MM-JJ, ex. --depuis 2026-09-05")
-    finally:
-        cx.close()
-    synthese = rediger_debrief_ia(cfg, d) if args.ia else None
-    texte = debrief_markdown(d, synthese)
-    sortie = Path(args.sortie) if args.sortie else \
-        Path(cfg.get("dossier_destination") or ".") / f"debriefing-depuis-{d['depuis']}.md"
-    try:
-        sortie.parent.mkdir(parents=True, exist_ok=True)
-        sortie.write_text(texte, encoding="utf-8")
-    except OSError as e:
-        print(f"[{NOM}] fichier non écrit ({e})", file=sys.stderr)
-        sortie = None
-    print(texte)
-    if sortie:
-        print(f"[{NOM}] débriefing enregistré : {sortie}")
-
-
-# ----------------------------------------------------------------------------
 # Le cockpit — fenêtre de tri (serveur web local)
 # ----------------------------------------------------------------------------
 import http.server
@@ -2903,89 +2586,6 @@ import subprocess
 import threading
 import types
 import webbrowser
-
-# Une seule relève IMAP à la fois (service + bouton « Relever maintenant » du cockpit).
-_VERROU_IMAP = threading.Lock()
-
-
-def _prereglages_imap():
-    import collecteur_imap as imap
-    return {k: {"nom": v["nom"], "serveur": v["serveur"], "port": v["port"], "aide": v["aide"]}
-            for k, v in imap.PREREGLAGES.items()}
-
-
-def _h(x):
-    return _html_lib.escape(str(x if x is not None else ""))
-
-
-def page_debrief(d, jugement_en_cours=False):
-    """Débriefing de retour d'absence, en page HTML autonome (servie par le cockpit)."""
-    c = d["chiffres"]
-    L = []
-    for cle, titre in SECTIONS_DEBRIEF:
-        items = d["sections"][cle]
-        if not items:
-            continue
-        ouvert = " open" if cle in ("a_faire", "echeance_passee", "agenda", "questions") else ""
-        L.append(f'<details class="sec {cle}"{ouvert}><summary>{_h(titre)} '
-                 f'<span class="n">{len(items)}</span></summary>')
-        for e in items[:300]:
-            lignes = _ligne_debrief(e, avec_resume=cle != "regle")
-            L.append(f'<div class="it u-{_h(e["urgence"])}"><div class="t">{_h(lignes[0])}</div>'
-                     + "".join(f'<div class="l">{_h(x)}</div>' for x in lignes[1:])
-                     + "</div>")
-        L.append("</details>")
-    exp = ", ".join(f"{_h(n)} ({k})" for n, k in d["expediteurs"])
-    alerte = ""
-    if c["a_juger"]:
-        alerte = (f'<div class="alerte">⚠ {c["a_juger"]} message(s) de la période ne sont pas encore '
-                  f'jugés par l\'IA (classés par les seules règles). '
-                  + ('<b>Jugement en cours…</b> recharge la page dans quelques minutes.'
-                     if jugement_en_cours else
-                     '<button id="juger">Les faire juger par l\'IA…</button>') + "</div>")
-    return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IAMail — débriefing depuis le {_h(d['depuis'])}</title><style>
-body{{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2433}}
-main{{max-width:860px;margin:0 auto;padding:16px}}h1{{font-size:20px;margin:6px 0}}
-.chiffres{{color:#555;margin-bottom:10px}}.alerte{{background:#fffaeb;border:1px solid #fedf89;
-padding:10px 14px;border-radius:10px;margin:10px 0}}
-.sec{{background:#fff;border:1px solid #e3e6ea;border-radius:10px;margin:10px 0;padding:6px 14px}}
-summary{{font-weight:600;cursor:pointer;padding:6px 0}}.n{{background:#eef;border-radius:10px;
-padding:1px 8px;font-size:13px}}.it{{border-top:1px solid #eee;padding:8px 0 8px 10px;
-border-left:4px solid #d0d5dd;margin:4px 0}}.u-critique{{border-left-color:#d92d20}}
-.u-haute{{border-left-color:#f79009}}.u-basse{{border-left-color:#98a2b3}}
-.t{{font-weight:500}}.l{{color:#475467;font-size:14px}}button{{font:inherit;padding:5px 12px;
-border-radius:8px;border:1px solid #98a2b3;background:#fff;cursor:pointer}}
-#synthese{{white-space:pre-wrap;background:#fff;border:1px solid #e3e6ea;border-radius:10px;
-padding:12px 14px;display:none}}.barre{{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}}
-</style></head><body><main>
-<h1>📋 Débriefing — depuis le {_h(d['depuis'])}</h1>
-<div class="chiffres">{c['messages']} messages reçus, {c['conversations']} conversations ;
-{c['masse']} newsletters et publicités mises de côté ; {c['suspects']} suspect(s) écarté(s).</div>
-{alerte}
-<div class="barre"><button id="vue">✨ Vue d'ensemble par l'IA</button>
-<a href="/debrief.md?depuis={_h(d['depuis'])}"><button>⬇ Télécharger (.md)</button></a>
-<a href="/"><button>← Cockpit</button></a></div>
-<div id="synthese"></div>
-{''.join(L)}
-<p class="chiffres">Qui a le plus écrit : {exp or '—'}</p>
-<p class="chiffres">Rien n'a été marqué comme lu sur le serveur : tes mails t'attendent tels
-quels dans ta messagerie.</p>
-</main><script>
-const depuis={json.dumps(d['depuis'])};
-const api=(p,b)=>fetch(p,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b)}}).then(r=>r.json());
-document.getElementById('vue').onclick=async e=>{{const b=e.target;b.disabled=true;b.textContent='⏳ rédaction…';
- const r=await api('/api/debrief-ia',{{depuis}});const s=document.getElementById('synthese');
- s.style.display='block';s.textContent=r.ok?r.synthese:('Indisponible : '+(r.erreur||''));b.textContent='✨ Vue d\\'ensemble par l\\'IA';b.disabled=false;}};
-const j=document.getElementById('juger');
-if(j)j.onclick=async()=>{{const est=await api('/api/juger-periode',{{depuis,compter:true}});
- if(!est.ok){{alert(est.erreur||'erreur');return;}}
- if(!est.n){{alert('Rien à juger.');return;}}
- if(!confirm('Faire juger '+est.n+' message(s) par l\\'IA ?\\n\\nCela consomme des crédits IA ('+est.n+' appel(s)). Compte quelques secondes par message.'))return;
- const r=await api('/api/juger-periode',{{depuis}});
- alert(r.ok?'Jugement lancé : recharge cette page dans quelques minutes.':('Impossible : '+(r.erreur||'')));}};
-</script></body></html>"""
 
 
 def _ouvrir_fichier(chemin):
@@ -3249,77 +2849,6 @@ def _effacer_profil_a_rejuger(cfg):
         os.replace(tmp, chemin)
 
 
-IMAP_CHAMPS = ("fournisseur", "adresse", "serveur", "port", "securite", "identifiant",
-               "dossiers", "jours")
-
-
-def imap_public(cfg):
-    """Réglages IMAP montrés au cockpit : JAMAIS le mot de passe, seulement s'il existe."""
-    i = dict(cfg.get("imap") or {})
-    out = {k: i.get(k) for k in IMAP_CHAMPS if k in i}
-    out["mot_de_passe_enregistre"] = bool(i.get("mot_de_passe")
-                                          or os.environ.get("IAMAIL_IMAP_MOT_DE_PASSE"))
-    out["actif"] = _collecteur(cfg) == "imap"
-    return out
-
-
-def imap_depuis_formulaire(donnees, ancien=None):
-    """Bloc 'imap' de la config à partir du formulaire du cockpit. Un mot de passe vide
-    garde celui déjà enregistré. Pur."""
-    ancien = dict(ancien or {})
-    d = donnees or {}
-    out = {}
-    four = str(d.get("fournisseur") or "autre").strip().lower()[:20]
-    out["fournisseur"] = four
-    out["adresse"] = str(d.get("adresse") or "").strip()[:200]
-    out["serveur"] = re.sub(r"[^A-Za-z0-9.\-]", "", str(d.get("serveur") or ""))[:200]
-    try:
-        out["port"] = max(1, min(65535, int(d.get("port") or 993)))
-    except (TypeError, ValueError):
-        out["port"] = 993
-    sec = str(d.get("securite") or "").strip().lower()
-    out["securite"] = sec if sec in ("ssl", "starttls") else ("ssl" if out["port"] == 993 else "starttls")
-    out["identifiant"] = str(d.get("identifiant") or "").strip()[:200] or out["adresse"]
-    dossiers = d.get("dossiers") or []
-    if isinstance(dossiers, str):
-        dossiers = re.split(r"[\n;]+", dossiers)
-    out["dossiers"] = [str(x).strip()[:200] for x in dossiers if str(x).strip()][:30]
-    try:
-        out["jours"] = max(0, min(3650, int(d.get("jours") if d.get("jours") not in (None, "") else 120)))
-    except (TypeError, ValueError):
-        out["jours"] = 120
-    mdp = str(d.get("mot_de_passe") or "")
-    out["mot_de_passe"] = mdp if mdp else str(ancien.get("mot_de_passe") or "")
-    return out
-
-
-def enregistrer_imap(cfg, donnees):
-    """Enregistre le compte IMAP (config.json, droits restreints au propriétaire), en fait
-    la source des mails si 'activer', et ajoute l'adresse à 'mes_adresses'."""
-    chemin = Path(cfg.get("_chemin_config") or "config.json")
-    brut = json.loads(chemin.read_text(encoding="utf-8")) if chemin.exists() else {}
-    bloc = imap_depuis_formulaire(donnees, brut.get("imap") or cfg.get("imap"))
-    brut["imap"] = bloc
-    if donnees.get("activer", True):
-        brut["collecteur"] = "imap"
-    adresses = list(brut.get("mes_adresses") or cfg.get("mes_adresses") or [])
-    a = bloc["adresse"].lower()
-    if "@" in a and a not in [x.lower() for x in adresses]:
-        adresses.append(a)
-    brut["mes_adresses"] = adresses
-    tmp = chemin.with_suffix(chemin.suffix + ".tmp")
-    tmp.write_text(json.dumps(brut, indent=2, ensure_ascii=False), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)          # le mot de passe est dans ce fichier
-    except OSError:
-        pass
-    os.replace(tmp, chemin)
-    cfg["imap"], cfg["mes_adresses"] = bloc, adresses
-    if "collecteur" in brut:
-        cfg["collecteur"] = brut["collecteur"]
-    return bloc
-
-
 def alertes_reglages(cfg):
     """Ce qui, dans les réglages, dégrade la pertinence — affiché en bandeau au cockpit."""
     out = []
@@ -3339,12 +2868,6 @@ def alertes_reglages(cfg):
     am = sys.modules.get("collecteur_applemail")
     if _collecteur(cfg) == "applemail" and am is not None and am.DERNIERE_ERREUR:
         out.append("Apple Mail : " + am.DERNIERE_ERREUR)
-    im = sys.modules.get("collecteur_imap")
-    if _collecteur(cfg) == "imap":
-        if im is not None and im.DERNIERE_ERREUR:
-            out.append("Compte IMAP : " + im.DERNIERE_ERREUR)
-        elif not (cfg.get("imap") or {}).get("serveur") and not (cfg.get("imap") or {}).get("fournisseur"):
-            out.append("Compte IMAP non configuré : renseigne-le dans les réglages.")
     return out
 
 
@@ -3394,7 +2917,6 @@ def faire_cockpit_handler(cfg):
     db = cfg["base_sqlite"]
     etat_audio = {"chemin": None}
     etat_rejuge = {"en_cours": False}
-    etat_imap = {"en_cours": False, "message": ""}
     etat_relie = lire_relie(cfg)
 
     class H(http.server.BaseHTTPRequestHandler):
@@ -3481,34 +3003,7 @@ def faire_cockpit_handler(cfg):
                             "ia": {"fournisseur": cfg_ia.get("fournisseur", "mock"),
                                    "modele": cfg_ia.get("modele", "")},
                             "rejuge_en_cours": etat_rejuge["en_cours"],
-                            "imap": imap_public(cfg),
-                            "imap_etat": etat_imap,
-                            "prereglages": _prereglages_imap(),
                             "relie": etat_relie})
-            elif u.path in ("/debrief", "/debrief.md"):
-                q = parse_qs(u.query)
-                depuis = (q.get("depuis", [""])[0] or "").strip() or \
-                    (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
-                cx = sqlite3.connect(db)
-                try:
-                    d = elements_debrief(cx, cfg, depuis)
-                except ValueError:
-                    cx.close()
-                    return self._json({"erreur": "date AAAA-MM-JJ attendue"}, 400)
-                cx.close()
-                if u.path == "/debrief.md":
-                    data = debrief_markdown(d).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
-                    self.send_header("Content-Disposition",
-                                     f'attachment; filename="debriefing-depuis-{d["depuis"]}.md"')
-                else:
-                    data = page_debrief(d, etat_rejuge["en_cours"]).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
             elif u.path == "/audio":
                 ch = etat_audio["chemin"]
                 if ch and Path(ch).exists():
@@ -3558,13 +3053,8 @@ def faire_cockpit_handler(cfg):
                 etat_relie.clear()
                 etat_relie.update(enregistrer_relie(cfg, c))
                 return self._json({"ok": True, **etat_relie})
-            if self.path.startswith("/api/imap") and (self.headers.get("Origin") or "").lower() \
-                    .startswith("moz-extension://"):
-                # Le compte et son mot de passe ne se règlent que depuis le cockpit lui-même.
-                return self._refuse()
             ecritures = ("/api/preciser", "/api/corriger", "/api/reglages", "/api/action",
-                         "/api/sync/confirme", "/api/sync/depuis-client", "/api/imap",
-                         "/api/imap/relever", "/api/juger-periode", "/api/debrief-ia")
+                         "/api/sync/confirme", "/api/sync/depuis-client")
             if etat_relie["relie"] and (self.path in ecritures
                                         or (self.path == "/api/rejuger" and not c.get("compter"))):
                 # Relié à GesEnt : GesEnt fait foi, le cockpit local est en lecture seule.
@@ -3610,77 +3100,6 @@ def faire_cockpit_handler(cfg):
                         config=cfg["_chemin_config"], retout=True, silencieux=True)),
                         daemon=True).start()
                 self._json({"ok": True, "alertes": alertes_reglages(cfg)})
-            elif self.path == "/api/imap/tester":
-                import collecteur_imap as imap
-                bloc = imap_depuis_formulaire(c, cfg.get("imap"))
-                self._json(imap.tester(bloc))
-            elif self.path == "/api/imap":
-                enregistrer_imap(cfg, c)
-                self._json({"ok": True, "imap": imap_public(cfg),
-                            "alertes": alertes_reglages(cfg)})
-            elif self.path == "/api/imap/relever":
-                # Relève + tri par les règles, SANS IA (gratuit) ; lecture seule sur le serveur.
-                if etat_imap["en_cours"] or not cfg.get("_chemin_config"):
-                    return self._json({"ok": False, "erreur": "déjà en cours"}, 409)
-
-                def releve():
-                    etat_imap.update(en_cours=True, message="relève en cours…")
-                    try:
-                        cmd_import(types.SimpleNamespace(config=cfg["_chemin_config"],
-                                                         mbox=None, limite=None))
-                        cmd_analyser(types.SimpleNamespace(config=cfg["_chemin_config"],
-                                                           retout=False, silencieux=True))
-                        cx = sqlite3.connect(db)
-                        n = cx.execute("SELECT COUNT(*) FROM messages WHERE source_type='imap'"
-                                       ).fetchone()[0]
-                        cx.close()
-                        etat_imap["message"] = f"relève terminée : {n} message(s) de la boîte IMAP dans l'archive."
-                    except BaseException as e:
-                        etat_imap["message"] = f"relève impossible : {e}"
-                    finally:
-                        etat_imap["en_cours"] = False
-                threading.Thread(target=releve, daemon=True).start()
-                self._json({"ok": True})
-            elif self.path == "/api/juger-periode":
-                # Retour d'absence : faire juger par l'IA tout ce qui ne l'est pas encore
-                # depuis une date. Le nombre (donc le coût) est annoncé avant.
-                try:
-                    jours = (datetime.now() - datetime.strptime(str(c.get("depuis"))[:10],
-                                                                "%Y-%m-%d")).days + 1
-                except ValueError:
-                    return self._json({"ok": False, "erreur": "date AAAA-MM-JJ attendue"}, 400)
-                jours = max(1, min(3650, jours))
-                if c.get("compter"):
-                    cx = sqlite3.connect(db)
-                    n = len(selection_ia(cx, False, jours))
-                    cx.close()
-                    return self._json({"ok": True, "n": n, "jours": jours})
-                if etat_rejuge["en_cours"] or not cfg.get("_chemin_config"):
-                    return self._json({"ok": False, "erreur": "déjà en cours"}, 409)
-
-                def juge():
-                    etat_rejuge["en_cours"] = True
-                    try:
-                        cmd_analyser_ia(types.SimpleNamespace(
-                            config=cfg["_chemin_config"], mock=False, retout=False,
-                            limite=None, jours=jours, compter=False))
-                    except BaseException as e:
-                        print(f"[{NOM}] jugement de la période : {e}", file=sys.stderr)
-                    finally:
-                        etat_rejuge["en_cours"] = False
-                threading.Thread(target=juge, daemon=True).start()
-                self._json({"ok": True})
-            elif self.path == "/api/debrief-ia":
-                cx = sqlite3.connect(db)
-                try:
-                    d = elements_debrief(cx, cfg, str(c.get("depuis") or "")[:10])
-                except ValueError:
-                    cx.close()
-                    return self._json({"ok": False, "erreur": "date AAAA-MM-JJ attendue"}, 400)
-                cx.close()
-                t = rediger_debrief_ia(cfg, d)
-                self._json({"ok": bool(t), "synthese": t,
-                            "erreur": None if t else "IA indisponible (clé absente ou réponse inutilisable)"})
             elif self.path == "/api/rejuger":
                 # Rejuge les derniers jours avec le profil courant : proposé, jamais
                 # automatique (appels IA payants, bornés ; corrections humaines exclues).
@@ -3815,7 +3234,7 @@ button.mini{padding:6px 9px;color:var(--mut)}
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--tx);width:min(640px,92vw);padding:18px}
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
-dialog input[type=text],dialog input[type=email],dialog input[type=password],dialog input[type=number],dialog select,dialog textarea{width:100%;font:14px system-ui;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--tx)}
+dialog input[type=text],dialog textarea{width:100%;font:14px system-ui;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--tx)}
 dialog textarea{min-height:150px;resize:vertical}dialog .aide{font-size:12px;color:var(--mut);margin-top:4px}
 #topotexte{white-space:pre-wrap;font-size:13px;margin-top:8px}
 #relie{display:none;max-width:840px;margin:10px auto 0;padding:10px 14px;border:1px solid #abefc6;background:#ecfdf3;color:#085d3a;border-radius:10px;font-size:14px}
@@ -3830,8 +3249,7 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
   <span id="compte" class="badge"></span>
   <label class="ctl" id="l-nonlus"><input type="checkbox" id="nonlus"> non-lus seulement</label>
   <label class="ctl spacer">Retour d'absence depuis <input type="date" id="depuis"></label>
-  <button id="debrief" title="Ce qui s'est passé depuis la date choisie (ou les 90 derniers jours)">📋 Débriefing</button>
-  <button id="reglages" title="Ta fonction, tes adresses, ton compte IMAP">⚙ Réglages</button>
+  <button id="reglages" title="Ta fonction, tes adresses">⚙ Réglages</button>
 </header>
 <div id="relie">🔗 Ce poste est <b>relié à GesEnt</b> : c'est là que l'on traite, délègue et corrige (GesEnt fait foi). Ce cockpit reste consultable, en lecture seule. <a id="relielien" target="_blank" rel="noopener">Ouvrir GesEnt</a></div>
 <div id="alerte"><div id="alertetexte"></div></div>
@@ -3848,23 +3266,6 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
     <button id="r-rejuger" title="Appels IA payants, bornés à 300 messages ; le nombre exact est annoncé avant">Enregistrer et rejuger les 14 derniers jours…</button>
     <button id="r-annuler">Fermer</button></div>
   <div class="aide" id="r-etat"></div>
-  <h1 style="margin-top:22px">Compte de messagerie (IMAP)</h1>
-  <div class="aide">Pour relever une boîte configurée dans aucun logiciel de ce poste (ex. ta boîte du travail chez Infomaniak).
-    <b>Lecture seule</b> : rien n'est marqué lu, déplacé ni supprimé sur le serveur — tes mails restent non lus dans ta messagerie habituelle.</div>
-  <label for="i-four">Hébergeur</label><select id="i-four"></select>
-  <div class="aide" id="i-aide"></div>
-  <label for="i-adresse">Adresse mail</label><input type="email" id="i-adresse" autocomplete="off">
-  <label for="i-mdp">Mot de passe de l'adresse mail</label><input type="password" id="i-mdp" autocomplete="new-password">
-  <label for="i-jours">Relever les … derniers jours (0 = toute la boîte)</label><input type="number" id="i-jours" min="0" max="3650" value="120">
-  <details style="margin-top:8px"><summary style="font-size:13px;color:var(--mut);cursor:pointer">Réglages avancés</summary>
-    <label for="i-serveur">Serveur IMAP</label><input type="text" id="i-serveur">
-    <label for="i-port">Port</label><input type="number" id="i-port" value="993">
-    <label for="i-ident">Identifiant (vide = l'adresse)</label><input type="text" id="i-ident">
-    <label for="i-dossiers">Dossiers à relever (un par ligne ; vide = boîte de réception ; * = tous sauf Envoyés, Brouillons, Corbeille, Indésirables)</label>
-    <textarea id="i-dossiers" style="min-height:50px"></textarea></details>
-  <div class="btns"><button id="i-tester">Tester la connexion</button>
-    <button class="ok" id="i-ok" title="Enregistre le compte, en fait la source des mails et lance une première relève (sans IA, gratuite)">Enregistrer et relever</button></div>
-  <div class="aide" id="i-etat"></div>
 </dialog>
 <div id="barreaudio" style="display:none;max-width:840px;margin:10px auto 0;padding:0 16px">
   <div style="background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px">
@@ -4014,36 +3415,10 @@ async function ouvrirReglages(){const r=await api('/api/reglages');const u=r.uti
   $('r-nom').value=u.nom||'';$('r-fonction').value=u.fonction||'';$('r-profil').value=u.profil||'';
   $('r-adresses').value=(r.mes_adresses||[]).join('\\n');
   $('r-etat').textContent=r.rejuge_en_cours?'Rejugement en cours…':('IA : '+r.ia.fournisseur+(r.ia.modele?' / '+r.ia.modele:''));
-  imapCharger(r);
   $('dlg').showModal();}
 async function sauver(){const r=await api('/api/reglages',{utilisateur:{nom:$('r-nom').value,fonction:$('r-fonction').value,profil:$('r-profil').value},
   mes_adresses:$('r-adresses').value.split(/[\\s,;]+/).filter(Boolean)});alertes(r.alertes);return r;}
 $('reglages').onclick=ouvrirReglages;
-// --- Compte IMAP ---
-let PRE={};
-function imapForm(){return {fournisseur:$('i-four').value,adresse:$('i-adresse').value.trim(),mot_de_passe:$('i-mdp').value,
-  jours:$('i-jours').value,serveur:$('i-serveur').value.trim(),port:$('i-port').value,identifiant:$('i-ident').value.trim(),
-  dossiers:$('i-dossiers').value.split('\\n').map(x=>x.trim()).filter(Boolean)};}
-function imapPre(){const p=PRE[$('i-four').value]||{};$('i-aide').textContent=p.aide||'';
-  if(p.serveur){$('i-serveur').value=p.serveur;$('i-port').value=p.port||993;}}
-async function imapCharger(r){PRE=r.prereglages||{};const i=r.imap||{};const s=$('i-four');
-  s.innerHTML=Object.entries(PRE).map(([k,v])=>'<option value="'+k+'">'+esc(v.nom)+'</option>').join('');
-  s.value=i.fournisseur||'infomaniak';imapPre();
-  $('i-adresse').value=i.adresse||'';$('i-mdp').value='';$('i-mdp').placeholder=i.mot_de_passe_enregistre?'(enregistré — laisser vide pour le garder)':'';
-  if(i.jours!=null)$('i-jours').value=i.jours;if(i.serveur)$('i-serveur').value=i.serveur;if(i.port)$('i-port').value=i.port;
-  $('i-ident').value=(i.identifiant&&i.identifiant!==i.adresse)?i.identifiant:'';$('i-dossiers').value=(i.dossiers||[]).join('\\n');
-  const e=r.imap_etat||{};$('i-etat').textContent=(i.actif?'Source des mails : ce compte IMAP. ':'')+(e.message||'');}
-$('i-four').onchange=imapPre;
-$('i-tester').onclick=async()=>{$('i-etat').textContent='⏳ connexion…';const r=await api('/api/imap/tester',imapForm());
-  $('i-etat').textContent=r.ok?('✅ Connexion réussie — '+(r.n_inbox!=null?r.n_inbox+' message(s) dans la boîte de réception sur la période, ':'')+'dossier Envoyés : '+(r.envoyes||'introuvable')+'. Dossiers : '+r.dossiers.join(', ')):('❌ '+r.erreur);};
-$('i-ok').onclick=async()=>{const t=await api('/api/imap/tester',imapForm());
-  if(!t.ok){$('i-etat').textContent='❌ '+t.erreur;return;}
-  await api('/api/imap',imapForm());$('i-mdp').value='';
-  const r=await api('/api/imap/relever',{});
-  $('i-etat').textContent=r.ok?'⏳ Relève lancée (sans IA). Les mails apparaissent au fur et à mesure ; le débriefing est disponible ensuite.':('Impossible : '+(r.erreur||''));
-  const suivi=setInterval(async()=>{const q=await api('/api/reglages');const e=q.imap_etat||{};$('i-etat').textContent=e.message||'';
-    if(!e.en_cours){clearInterval(suivi);charger();alertes(q.alertes);}},4000);};
-$('debrief').onclick=()=>{const d=state.depuis||new Date(Date.now()-90*864e5).toISOString().slice(0,10);window.open('/debrief?depuis='+d,'_blank');};
 $('r-annuler').onclick=()=>$('dlg').close();
 $('r-ok').onclick=async()=>{await sauver();$('dlg').close();charger();};
 $('r-rejuger').onclick=async()=>{await sauver();
@@ -4776,17 +4151,6 @@ def main(argv=None):
     s = sub.add_parser("brief", help="topo du matin en cases (d'après l'IA)")
     s.add_argument("--nombre", type=int, default=15)
     s.set_defaults(func=cmd_brief)
-
-    s = sub.add_parser("debrief", help="débriefing de retour d'absence (depuis une date)")
-    s.add_argument("--depuis", default=None, help="AAAA-MM-JJ, premier jour d'absence")
-    s.add_argument("--jours", type=int, default=90, help="à défaut de --depuis : N derniers jours")
-    s.add_argument("--ia", action="store_true",
-                   help="ajoute une vue d'ensemble rédigée par l'IA (un seul appel)")
-    s.add_argument("--sortie", default=None, help="fichier Markdown (défaut : dans l'archive)")
-    s.set_defaults(func=cmd_debrief)
-
-    s = sub.add_parser("imap-tester", help="teste la connexion au compte IMAP configuré")
-    s.set_defaults(func=cmd_imap_tester)
 
     s = sub.add_parser("topo-audio", help="génère le topo du matin en audio (voix locale)")
     s.add_argument("--par-case", type=int, default=5, dest="par_case")

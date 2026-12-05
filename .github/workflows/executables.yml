@@ -54,6 +54,7 @@ jobs:
         run: |
           python -I moteur/tests/run_conformance.py
           python -I compagnon/tests/test_pertinence.py
+          python -I outils/retour-absence/tests/test_retour_absence.py
 
       - uses: actions/setup-node@v6
         if: runner.os == 'Linux'

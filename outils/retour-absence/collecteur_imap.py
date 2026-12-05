@@ -1,8 +1,8 @@
 """Collecteur IMAP direct — relever une boîte sans qu'elle soit configurée sur le poste.
 
-Le compagnon se connecte lui-même au serveur (Infomaniak, OVH, hébergeur de l'entreprise…)
-avec l'adresse et le mot de passe saisis dans le cockpit (⚙ Réglages → Compte IMAP).
-Aucun logiciel de mail n'est nécessaire sur ce poste.
+Utilisé par le script ponctuel retour_absence.py (hors du programme IAMail) : il se
+connecte lui-même au serveur (Infomaniak, OVH, hébergeur de l'entreprise…) avec l'adresse
+et le mot de passe donnés au lancement. Aucun logiciel de mail n'est nécessaire.
 
 STRICTEMENT EN LECTURE SEULE :
 - les dossiers sont ouverts en EXAMINE (`select(..., readonly=True)`) ;
@@ -107,7 +107,7 @@ def manque(p):
     if not p["identifiant"]:
         return "adresse / identifiant non renseigné"
     if not p["mot_de_passe"]:
-        return f"mot de passe absent (réglages du cockpit ou variable {VAR_MOT_DE_PASSE})"
+        return f"mot de passe absent (variable {VAR_MOT_DE_PASSE} ou saisie au lancement)"
     if any(p["serveur"].lower().endswith(s) for s in SERVEURS_OAUTH):
         return ("Microsoft 365 / Outlook.com refusent la connexion IMAP par mot de passe "
                 "(OAuth2 obligatoire) : utilise le collecteur Outlook ou Thunderbird")

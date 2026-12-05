@@ -11,7 +11,6 @@ python -m pip install --quiet --upgrade pyinstaller pywin32
 python -m PyInstaller --noconfirm --onefile --name iamail `
   --add-data "..\moteur;moteur" `
   --hidden-import collecteur_outlook `
-  --hidden-import collecteur_applemail --hidden-import collecteur_imap `
   --hidden-import win32com --hidden-import win32com.client `
   --hidden-import win32timezone --hidden-import pythoncom --hidden-import pywintypes `
   iamail_compagnon.py
