@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../compagnon"
 python3 -m PyInstaller --noconfirm --onefile --name iamail \
   --add-data "../moteur:moteur" \
   --hidden-import collecteur_outlook \
+  --hidden-import collecteur_applemail --hidden-import collecteur_imap \
   iamail_compagnon.py
 echo
 echo "✅ Exécutable : $(cd .. && pwd)/compagnon/dist/iamail"

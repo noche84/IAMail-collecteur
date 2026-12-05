@@ -265,3 +265,51 @@ Tests : `python3 -I compagnon/tests/test_pertinence.py` et
   message est **rejugé** avec elle (un appel IA), et elle sert d'**exemple** pour les
   messages semblables. Jamais de rejugement d'un classement corrigé à la main.
 
+
+## Nouveautés 1.24 — compte IMAP direct et débriefing de retour d'absence
+
+**Relever une boîte qui n'est configurée dans aucun logiciel de ce poste** (ex. la boîte
+du travail chez Infomaniak, lue ici sur l'ordinateur perso) :
+
+- Cockpit → ⚙ Réglages → **Compte de messagerie (IMAP)** : hébergeur (Infomaniak, OVH,
+  Combell, Gmail, autre), adresse, mot de passe, nombre de jours à relever. « Tester la
+  connexion » liste les dossiers sans rien lire ; « Enregistrer et relever » fait de ce
+  compte la source des mails (`"collecteur": "imap"`) et lance une première relève
+  **sans IA** (gratuite). L'adresse est ajoutée à « tes adresses ».
+- **Strictement en lecture seule** : dossiers ouverts en `EXAMINE`, messages lus en
+  `BODY.PEEK[]`. **Rien n'est marqué lu**, déplacé ni supprimé sur le serveur : on
+  dégrossit ici, puis on lit pour de vrai dans Outlook / le webmail. « Traité » reste
+  propre au cockpit (pas de retour-mail en IMAP).
+- Infomaniak : `mail.infomaniak.com`, port 993 (SSL), identifiant = l'adresse complète,
+  mot de passe = celui **créé pour l'adresse mail** dans le Service Mail (pas celui du
+  compte Infomaniak).
+- Le mot de passe est rangé dans `config.json` (droits 600, jamais renvoyé au
+  navigateur) ; la variable d'environnement `IAMAIL_IMAP_MOT_DE_PASSE` a priorité.
+- Dossiers : vide = boîte de réception ; `*` = tous sauf Envoyés, Brouillons, Corbeille,
+  Indésirables, Archives ; ou une liste de noms. Le dossier **Envoyés** est détecté et
+  ses en-têtes indexés (« tu as répondu »).
+- Microsoft 365 / Outlook.com : refusés (connexion par mot de passe interdite par
+  Microsoft) — utiliser les collecteurs Outlook ou Thunderbird.
+- En ligne de commande : `imap-tester`, puis `import` (ou le `service`).
+
+**Débriefing de retour d'absence** — bouton **📋 Débriefing** du cockpit (depuis la date
+« Retour d'absence depuis », sinon les 90 derniers jours), ou
+`debrief --depuis 2026-09-05 [--ia]` :
+
+- regroupé par **conversation**, état le plus récent : *Encore à faire* ; *Échéance
+  passée pendant ton absence* (à vérifier : quelqu'un s'en est peut-être chargé) ; *À
+  venir dans ton agenda* ; *L'IA a besoin d'une précision* ; *Pour info* ; *Déjà réglé*
+  (tu as répondu). Newsletters et suspects mis de côté et comptés ;
+- « ✨ Vue d'ensemble par l'IA » : un seul appel, à partir des résumés déjà produits ;
+- « Les faire juger par l'IA… » : juge d'un coup les mails de la période pas encore
+  jugés (le nombre est annoncé avant ; le service, lui, n'en juge que 20 par cycle) ;
+- export Markdown (`debriefing-depuis-AAAA-MM-JJ.md`, aussi écrit dans l'archive par
+  la commande `debrief`).
+
+Mise en route type, après trois mois d'absence :
+```bash
+python3 iamail_compagnon.py --config config.json service      # puis ⚙ Réglages → Compte IMAP
+python3 iamail_compagnon.py --config config.json analyser-ia --jours 92 --compter
+python3 iamail_compagnon.py --config config.json analyser-ia --jours 92
+python3 iamail_compagnon.py --config config.json debrief --depuis 2026-09-05 --ia
+```

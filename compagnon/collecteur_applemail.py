@@ -291,9 +291,10 @@ def _ferme(res):
     return bool(res.get("ferme"))
 
 
-def archiver_source(cfg, cx, C, brut, ref, lu, dossier_logique):
+def archiver_source(cfg, cx, C, brut, ref, lu, dossier_logique, source_type=SOURCE_TYPE):
     """Archive une source brute en .eml + .json et l'indexe — mêmes nom, métadonnées et
-    colonnes que l'import mbox ; source_type='applemail', source_ref=id Mail.
+    colonnes que l'import mbox ; source_type='applemail' (ou celui du collecteur
+    appelant, p.ex. 'imap'), source_ref=id côté client.
     Renvoie 'archive', 'doublon' ou 'erreur'."""
     msg = email.message_from_bytes(brut)
     mid = C._message_id(msg)
@@ -319,7 +320,7 @@ def archiver_source(cfg, cx, C, brut, ref, lu, dossier_logique):
         "fichier_eml": str(dest_eml),
         "pieces_jointes": C._pieces_jointes(msg),
         "collecte_at": datetime.now(timezone.utc).isoformat(),
-        "collecteur": {"nom": C.NOM, "version": C.VERSION, "source": SOURCE_TYPE},
+        "collecteur": {"nom": C.NOM, "version": C.VERSION, "source": source_type},
     }
     try:
         C.ecrire_atomique(brut, dest_eml)
@@ -339,7 +340,7 @@ def archiver_source(cfg, cx, C, brut, ref, lu, dossier_logique):
          str(dest_eml), str(dest_json),
          json.dumps(meta["pieces_jointes"], ensure_ascii=False), dossier_logique,
          meta["collecte_at"], C._corps_texte(msg, C._extrait_max(cfg)),
-         ref, SOURCE_TYPE, 0 if lu else 1))
+         ref, source_type, 0 if lu else 1))
     return "archive"
 
 
