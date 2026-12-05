@@ -13,6 +13,7 @@ import mailbox
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 RACINE = Path(__file__).resolve().parent.parent
@@ -63,6 +64,9 @@ def main():
                   "ia": {"fournisseur": "mock"}})
         cfg.write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
 
+        # Date relative : le topo ne couvre que les derniers jours (une date fixe finit
+        # par sortir de sa fenêtre et faire échouer la vérification).
+        veille = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%a, %d %b %Y")
         mb = mailbox.mbox(str(tmp / "INBOX"))
         for i, (de, sujet, corps) in enumerate([
             ("Marc Petit <marc.petit@client.be>", "Serveur de fichiers inaccessible",
@@ -73,7 +77,7 @@ def main():
         ]):
             extra = "List-Unsubscribe: <mailto:u@promo.exemple.com>\n" if "news@" in de else ""
             mb.add((f"From: {de}\nTo: moi@exemple.be\nSubject: {sujet}\n"
-                   f"Message-ID: <verif{i}@exemple.be>\nDate: Mon, 16 Nov 2026 09:0{i}:00 +0100\n"
+                   f"Message-ID: <verif{i}@exemple.be>\nDate: {veille} 09:0{i}:00 +0000\n"
                    f"{extra}Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n"
                    f"{corps}\n").encode("utf-8"))
         mb.flush(); mb.close()
