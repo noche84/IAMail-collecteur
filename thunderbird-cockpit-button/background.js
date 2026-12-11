@@ -146,6 +146,28 @@ async function retirerEtiquette(mid, cle) {
   return ok;
 }
 
+// --- Réponse préparée dans le cockpit : fenêtre de réponse préremplie, RIEN ne part seul ---
+// Le brouillon est placé au-dessus du message cité ; l'utilisateur relit, complète et envoie.
+const echapperHtml = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function brouillonHtml(corps) {
+  return "<p>" + echapperHtml(corps).split(/\n{2,}/).map(p => p.replace(/\n/g, "<br>")).join("</p><p>") + "</p>";
+}
+async function ouvrirReponse(mid, corps) {
+  const msgs = await messagesParIdAutonomes(mid);
+  if (!msgs.length) return false;
+  const onglet = await messenger.compose.beginReply(msgs[0].id, "replyToSender");
+  try {   // la fenêtre est ouverte : quoi qu'il arrive ensuite, on ne la rouvrira pas
+    const d = await messenger.compose.getComposeDetails(onglet.id);
+    if (d.isPlainText) {
+      await messenger.compose.setComposeDetails(onglet.id, { plainTextBody: corps + "\n\n" + (d.plainTextBody || "") });
+    } else {
+      const b = d.body || "", html = brouillonHtml(corps);
+      await messenger.compose.setComposeDetails(onglet.id, { body: /<body[^>]*>/i.test(b) ? b.replace(/<body[^>]*>/i, m => m + html) : html + b });
+    }
+  } catch (e) { /* fenêtre ouverte sans le texte : l'utilisateur peut coller depuis le cockpit */ }
+  return true;
+}
+
 // --- Synchro cockpit local -> Thunderbird (boîtes non reliées) ---
 let enCours = false;
 async function synchroLocale() {
@@ -158,10 +180,14 @@ async function synchroLocale() {
     const marques = [], demarques = [];
     for (const mid of (r.a_marquer || []))   if (await poserEtiquette(mid, et.cle))   marques.push(mid);
     for (const mid of (r.a_demarquer || [])) if (await retirerEtiquette(mid, et.cle)) demarques.push(mid);
-    if (marques.length || demarques.length) {
+    const reponses_ouvertes = [];
+    for (const x of (r.a_repondre || [])) {
+      try { if (await ouvrirReponse(x.id, String(x.corps || ""))) reponses_ouvertes.push(x.id); } catch (e) {}
+    }
+    if (marques.length || demarques.length || reponses_ouvertes.length) {
       await fetch(API + "/api/sync/confirme", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ marques, demarques }),
+        body: JSON.stringify({ marques, demarques, reponses_ouvertes }),
       });
     }
   } catch (e) { /* compagnon éteint : on retentera au prochain tour */ }
