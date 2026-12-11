@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.25.4"
+VERSION = "1.26.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -351,6 +351,26 @@ def cmd_watch(args):
         print(f"\n[{NOM}] arrêt.")
     finally:
         cx.close()
+
+
+def cmd_demandes(args):
+    cfg = charger_config(args.config)
+    charger_moteur(cfg)
+    cx = connexion(cfg["base_sqlite"])
+    _assurer_colonnes(cx)
+    try:
+        r = demandes_clients(cx, args.jours)
+    finally:
+        cx.close()
+    t = r["total"]
+    h = lambda v: "—" if v is None else f"{v} h"
+    print(f"Demandes de clients ({r['jours']} jours) : {t['recues']} reçues, {t['repondues']} répondues, "
+          f"{t['sans_reponse_traitees']} traitées sans réponse écrite")
+    print(f"Première réponse : médiane {h(t['mediane'])}, moyenne {h(t['moyenne'])} (heures ouvrées) ; "
+          f"{t['dans_objectif']} en {r['objectif_h']} h ou moins")
+    print(f"En souffrance (sans réponse depuis {r['seuil_h']} h ouvrées) : {len(r['souffrance'])}")
+    for d in r["souffrance"]:
+        print(f"  - {d['date_txt']}  {d['nom']} — {d['resume'] or d['sujet']}  ({d['attente_heures']} h)")
 
 
 def cmd_stats(args):
@@ -2778,6 +2798,138 @@ def _ext_json(v):
         return {}
 
 
+# ── Demandes de clients (règle commune avec GesEnt : Mail-22, ADR 0052) ──────────────
+# Une mesure, pas une règle de tri (hors moteur) : la même définition des deux côtés.
+DEMANDES_CATEGORIES = ("demande_devis", "depannage", "entretien", "reclamation")
+DEMANDES_SEUIL_H = 48          # sans réponse depuis 48 heures ouvrées → « en souffrance »
+DEMANDES_FENETRE_JOURS = 30    # plus ancienne : historique, plus en souffrance
+DEMANDES_OBJECTIF_H = 24       # objectif affiché : première réponse dans la journée ouvrée
+
+_SQL_DEMANDE = (
+    "(CASE WHEN ia_categorie IS NOT NULL AND COALESCE(ia_source,'') NOT IN ('','erreur') "
+    "THEN ia_categorie ELSE categorie END) IN (" + ",".join("'" + c + "'" for c in DEMANDES_CATEGORIES) + ") "
+    "AND COALESCE(suspect,0)=0 AND NOT (COALESCE(bulk,0)=1 AND COALESCE(important,0)=0) "
+    "AND COALESCE(expediteur_humain,1)=1 AND COALESCE(pour_moi,1)!=0")
+
+
+def heures_ouvrees(d0, d1):
+    """Heures écoulées sans compter le samedi ni le dimanche (heure du poste)."""
+    if d0 is None or d1 is None:
+        return 0.0
+    d0, d1 = _local(d0), _local(d1)
+    minutes, cur = 0.0, d0
+    while cur < d1:
+        minuit = (cur + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        bout = minuit if minuit < d1 else d1
+        if cur.weekday() < 5:
+            minutes += (bout - cur).total_seconds() / 60
+        cur = bout
+    return round(minutes / 60, 1)
+
+
+def premiere_reponse(row, idx):
+    """PREMIÈRE réponse de l'utilisateur à l'expéditeur après ce message (datetime ou None)
+    — même rattachement que repondu_apres, mais la plus ancienne : c'est le délai qui compte."""
+    d0 = _dt_message(row.get("date_mail") or row.get("date"))
+    if d0 is None:
+        return None
+    if d0.tzinfo is None:
+        d0 = d0.replace(tzinfo=timezone.utc)
+    fkey = _sujet_fil(row.get("sujet"))
+    spec = (_adresses_spec(row.get("de_adresse") or row.get("de") or "") or [""])[0]
+    if not fkey or not spec or not idx:
+        return None
+    c = [d for d, dest in idx.get("fil_dest", {}).get(fkey, []) + idx.get("fil_sujet", {}).get(fkey, [])
+         if d > d0 and spec in dest]
+    return min(c) if c else None
+
+
+def _mediane(valeurs):
+    v = sorted(valeurs)
+    if not v:
+        return None
+    m = len(v) // 2
+    return round(v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2, 1)
+
+
+def demandes_clients(cx, jours=30, maintenant=None, idx=None):
+    """Délai de première réponse aux demandes de clients et demandes en souffrance.
+
+    - demande de client : catégorie demande_devis / depannage / entretien / reclamation,
+      écrite par une personne, ni suspecte, ni masse non importante, ni reçue en copie ;
+    - délai : heures OUVRÉES entre réception et première réponse (dossier Envoyés) ;
+    - en souffrance : sans réponse, ni traitée ni reportée, depuis au moins 48 heures
+      ouvrées et depuis moins de 30 jours."""
+    now = maintenant or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    plancher = now - timedelta(days=max(jours, DEMANDES_FENETRE_JOURS))
+    debut = now - timedelta(days=jours)
+    fenetre = now - timedelta(days=DEMANDES_FENETRE_JOURS)
+    rows = cx.execute(
+        "SELECT message_id, de_adresse, sujet, date_mail, etat, ia_resume, ia_source FROM messages "
+        "WHERE " + _SQL_DEMANDE + " AND date_mail >= ? ORDER BY date_mail",
+        (plancher.isoformat(),)).fetchall()
+    idx = idx if idx is not None else index_envoyes(cx, now)
+    lignes, souffrance = [], []
+    for mid, de, sujet, date_mail, etat, resume, source in rows:
+        dm = _dt_message(date_mail)
+        if dm is None:
+            continue
+        if dm.tzinfo is None:
+            dm = dm.replace(tzinfo=timezone.utc)
+        rep = premiere_reponse({"date_mail": date_mail, "sujet": sujet, "de_adresse": de}, idx)
+        if dm >= debut:
+            lignes.append({"semaine": _local(dm).date() - timedelta(days=_local(dm).weekday()),
+                           "delai": heures_ouvrees(dm, rep) if rep else None,
+                           "traitee": etat == "traite"})
+        if rep is None and etat is None and dm >= fenetre:
+            attente = heures_ouvrees(dm, now)
+            if attente >= DEMANDES_SEUIL_H:
+                souffrance.append({"id": mid, "nom": _nom_affiche(de), "sujet": sujet or "",
+                                   "resume": resume if _juge_par_ia(source) else None,
+                                   "attente_heures": attente,
+                                   "date_txt": _local(dm).strftime("%d/%m %H:%M")})
+
+    def compter(g):
+        delais = [l["delai"] for l in g if l["delai"] is not None]
+        return {"recues": len(g), "repondues": len(delais),
+                "sans_reponse_traitees": sum(1 for l in g if l["delai"] is None and l["traitee"]),
+                "mediane": _mediane(delais),
+                "moyenne": round(sum(delais) / len(delais), 1) if delais else None,
+                "dans_objectif": sum(1 for d in delais if d <= DEMANDES_OBJECTIF_H)}
+
+    semaines = {}
+    for l in lignes:
+        semaines.setdefault(l["semaine"], []).append(l)
+    return {"jours": jours, "seuil_h": DEMANDES_SEUIL_H, "objectif_h": DEMANDES_OBJECTIF_H,
+            "total": compter(lignes),
+            "semaines": [{"semaine": k.isoformat(), **compter(v)} for k, v in sorted(semaines.items(), reverse=True)],
+            "souffrance": souffrance}
+
+
+def ajouter_demandes_en_souffrance(court, complet, s):
+    """Phrase en tête du topo (juste après le résumé) et dans le topo court — ajoutée
+    APRÈS la rédaction, hors entrée IA : le format du moteur ne change pas. Même texte
+    que GesEnt (TopoDuMatin::ajouterDemandesEnSouffrance)."""
+    n = int((s or {}).get("nombre") or 0)
+    if not n:
+        return court, complet
+    j = int(s.get("jours") or 0)
+    plus = (f", la plus ancienne de {s['nom']} (« {_sujet_court(s.get('sujet') or '')} »), "
+            f"il y a {j} jour{'s' if j > 1 else ''}") if s.get("nom") else ""
+    if n == 1:
+        phrase = ("Une demande de client attend une réponse depuis plus de deux jours ouvrés"
+                  + plus.replace(", la plus ancienne de", " : celle de") + ".")
+    else:
+        phrase = f"{n} demandes de clients attendent une réponse depuis plus de deux jours ouvrés{plus}."
+    morceaux = re.split(r"\n\s*\n", complet, maxsplit=1)
+    complet = (morceaux[0] + "\n\n" + phrase + "\n\n" + morceaux[1]) if len(morceaux) == 2 else complet + "\n\n" + phrase
+    court = court.rstrip() + " " + ("Une demande de client attend votre réponse." if n == 1
+                                    else f"{n} demandes de clients attendent votre réponse.")
+    return court, complet
+
+
 COCKPIT_JOURS = 7          # « À traiter » : les derniers jours…
 ATTENTE_JOURS = 14         # … plus les demandes restées sans réponse de cette période
 ATTENTE_APRES_H = 20       # une demande devient « attend ta réponse » après ce délai
@@ -3327,6 +3479,17 @@ def faire_cockpit_handler(cfg):
                                       jours=int(cfg.get("cockpit_jours") or COCKPIT_JOURS))
                 self._json({"cases": cases, **infos,
                             "jours": int(cfg.get("cockpit_jours") or COCKPIT_JOURS)})
+            elif u.path == "/api/demandes":
+                q = parse_qs(u.query)
+                try:
+                    jours = max(1, min(365, int(q.get("jours", ["30"])[0])))
+                except ValueError:
+                    jours = 30
+                cx = _ouvrir_db(db)
+                try:
+                    self._json(demandes_clients(cx, jours))
+                finally:
+                    cx.close()
             elif u.path == "/api/reglages":
                 cfg_ia = _config_ia(cfg)
                 self._json({"utilisateur": cfg.get("utilisateur") or {},
@@ -3623,6 +3786,10 @@ dialog textarea{min-height:150px;resize:vertical}dialog .aide{font-size:12px;col
 #relie{display:none;max-width:840px;margin:10px auto 0;padding:10px 14px;border:1px solid #abefc6;background:#ecfdf3;color:#085d3a;border-radius:10px;font-size:14px}
 #relie a{color:inherit;font-weight:600}
 body.relie #relie{display:block}
+#demandes{display:none;max-width:840px;margin:10px auto 0;padding:10px 14px;border:1px solid var(--line);background:var(--card);border-radius:10px;font-size:14px}
+#demandes.rouge{border-color:#f04438}#demandes summary{cursor:pointer;list-style:none}#demandes summary::-webkit-details-marker{display:none}
+#demandes ul{margin:8px 0 0;padding-left:18px;font-size:13px}#demandes li{margin:3px 0}#demandes a{color:var(--acc);cursor:pointer}
+#demandes .mut{color:var(--mut);font-size:12px}
 body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #reglages{display:none}
 </style></head><body>
 <header>
@@ -3636,6 +3803,7 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
 </header>
 <div id="relie">🔗 Ce poste est <b>relié à GesEnt</b> : c'est là que l'on traite, délègue et corrige (GesEnt fait foi). Ce cockpit reste consultable, en lecture seule. <a id="relielien" target="_blank" rel="noopener">Ouvrir GesEnt</a></div>
 <div id="alerte"><div id="alertetexte"></div></div>
+<details id="demandes"><summary id="demandestitre"></summary><div id="demandesliste"></div></details>
 <div id="progres"><div id="progrestexte"></div><div class="barre"><div id="progresbarre"></div></div></div>
 <dialog id="dlg">
   <h1>Réglages — pour qui l'IA trie</h1>
@@ -3786,12 +3954,24 @@ async function charger(){
     for(const items of groupes.values()){total+=items.length;
       m.appendChild(items.length>1?groupe(items):carte(items[0]));}
   }
-  maj();
+  maj();chargerDemandes();
   const n=[];if(r.masques_repondus)n.push(r.masques_repondus+' auxquel(s) tu as déjà répondu');
   if(r.masques_anciens)n.push(r.masques_anciens+' de plus de '+r.jours+' jours sans demande en attente');
   if(n.length){const d=document.createElement('div');d.className='masques';
     d.textContent='Masqués : '+n.join(' · ')+'. Pour les revoir, choisis une date « depuis ».';m.appendChild(d);}
 }
+// --- Demandes de clients : délai de première réponse (règle commune avec GesEnt) ---
+const dureeH=h=>h==null?'—':(h<1?Math.round(h*60)+' min':(h<48?String(h).replace('.',',')+' h':String(Math.round(h/2.4)/10).replace('.',',')+' j'));
+async function chargerDemandes(){let r;try{r=await api('/api/demandes?jours=30');}catch(e){return;}
+  const t=r.total,n=r.souffrance.length,box=document.getElementById('demandes');
+  if(!t.recues&&!n){box.style.display='none';return;}
+  box.style.display='block';box.classList.toggle('rouge',n>0);
+  document.getElementById('demandestitre').innerHTML='📨 <b>Demandes de clients</b> (30 jours) : '+t.recues+' reçue(s) · première réponse en <b>'+dureeH(t.mediane)+'</b> <span class="mut">(médiane, heures ouvrées)</span> · '
+    +(n?'<b style="color:#b42318">'+n+' sans réponse depuis plus de '+(r.seuil_h/24)+' jours ouvrés ▸</b>':'aucune en souffrance');
+  const l=document.getElementById('demandesliste');
+  l.innerHTML=n?'<ul>'+r.souffrance.map(d=>'<li><a data-id="'+esc(d.id)+'">'+esc(d.nom)+' — '+esc(d.resume||d.sujet)+'</a> <span class="mut">reçue le '+esc(d.date_txt)+', '+dureeH(d.attente_heures)+' ouvrées</span></li>').join('')+'</ul>'
+    :'<div class="mut" style="margin-top:6px">'+t.repondues+' répondue(s), dont '+t.dans_objectif+' en '+r.objectif_h+' h ouvrées ; '+t.sans_reponse_traitees+' traitée(s) sans réponse écrite.</div>';
+  l.querySelectorAll('a[data-id]').forEach(a=>a.onclick=async()=>{await api('/api/ouvrir',{id:a.dataset.id});});}
 function setVue(v){state.vue=v;
   document.getElementById('v-atraiter').classList.toggle('on',v==='atraiter');
   document.getElementById('v-reporte').classList.toggle('on',v==='reporte');
@@ -4168,8 +4348,13 @@ def elements_topo(cx, cfg):
         "AND ia_action=1 AND ia_urgence IN ('critique','haute','normale')",
         (plancher,)).fetchone()[0]
     compte = {c: sum(1 for e in elements if e["case"] == c) for c in _CASES_TOPO}
+    souffrance = demandes_clients(cx, DEMANDES_FENETRE_JOURS, idx=envois)["souffrance"]
+    plus = souffrance[0] if souffrance else None
+    demandes = {"nombre": len(souffrance), "nom": plus["nom"] if plus else None,
+                "sujet": plus["sujet"] if plus else None,
+                "jours": int(plus["attente_heures"] // 24) if plus else None}
     return {"elements": elements, "evenements": evenements, "compte": compte,
-            "suspects": n_susp, "anciens": anciens, "aujourdhui": auj}
+            "suspects": n_susp, "anciens": anciens, "aujourdhui": auj, "demandes": demandes}
 
 
 def _heure_dite(hhmm):
@@ -4375,9 +4560,9 @@ def construire_script_topo(cfg, par_case=5, utiliser_ia=True):
         if utiliser_ia:
             redige = rediger_topo_ia(cfg, t, cx)
             if redige:
-                return redige[0], redige[1], "ia"
+                return (*ajouter_demandes_en_souffrance(redige[0], redige[1], t.get("demandes")), "ia")
         court, complet = script_topo_gabarit(t, par_case)
-        return court, complet, "gabarit"
+        return (*ajouter_demandes_en_souffrance(court, complet, t.get("demandes")), "gabarit")
     finally:
         cx.close()
 
@@ -4678,6 +4863,9 @@ def main(argv=None):
     s = sub.add_parser("suggerer-adresses", help="propose tes adresses pour 'mes_adresses'")
     s.set_defaults(func=cmd_suggerer_adresses)
 
+    s = sub.add_parser("demandes", help="demandes de clients : délai de première réponse, en souffrance")
+    s.add_argument("--jours", type=int, default=30)
+    s.set_defaults(func=cmd_demandes)
     s = sub.add_parser("stats", help="statistiques")
     s.set_defaults(func=cmd_stats)
 
