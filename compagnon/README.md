@@ -228,6 +228,14 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
 
+## Nouveautés 1.28 — agent Outlook : réponse préparée, rangements
+
+- « Ouvrir la réponse dans **Outlook** » : avec l'agent Outlook, la fenêtre *Répondre* s'ouvre
+  aussitôt par COM, brouillon au-dessus du message cité ; rien n'est envoyé.
+- Supprimé ou déplacé dans Outlook = traité au cockpit (un mail introuvable ne l'est jamais).
+- Retour-mail borné aux 30 derniers jours et à ce qui reste à appliquer. Détails :
+  `AGENT-OUTLOOK.md`.
+
 ## Nouveautés 1.27 — « ✍ Préparer une réponse » (extension 2.3.0)
 
 - Sur chaque carte du cockpit : l'IA rédige un **brouillon de réponse** (mêmes consignes que

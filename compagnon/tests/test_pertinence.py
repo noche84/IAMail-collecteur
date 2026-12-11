@@ -863,6 +863,83 @@ class Outlook(unittest.TestCase):
         self.assertIn(b"Reply-To: autre@ailleurs.com", eml)
 
 
+class OutlookReponseEtRangements(Base):
+    """Outlook : réponse préparée ouverte par COM ; supprimé ou déplacé = traité."""
+
+    def test_decisions_rangements(self):
+        d = O.decisions_retour([
+            ("supprime", "r1", None, None, False, "range"),
+            ("deja", "r2", "traite", "traite", True, "range"),     # déjà traité : rien
+            ("introuvable", "r3", None, None, None, None),        # Outlook fermé : jamais « rangé »
+            ("ici", "r4", None, None, True, "suivi"),             # étiquette posée dans Outlook
+            ("ancien", "r5", "traite", None, None),               # ancienne forme (5 champs)
+        ])
+        self.assertEqual(d["ranges"], ["supprime"])
+        self.assertEqual(d["traiter"], ["ici"])
+        self.assertEqual(d["marquer"], [("ancien", "r5")])
+        self.assertEqual(O.lieu_item("S|corbeille", {"S|inbox"}, "S|corbeille"), "range")
+        self.assertEqual(O.lieu_item("S|clients", {"S|inbox"}, "S|corbeille"), "range")
+        self.assertEqual(O.lieu_item("S|inbox", {"S|inbox"}, "S|corbeille"), "suivi")
+        self.assertIsNone(O.lieu_item(None, {"S|inbox"}, "S|corbeille"))
+
+    def test_inserer_brouillon(self):
+        h = O.inserer_brouillon('<html><body lang="fr"><div>Cité</div></body></html>',
+                                "Bonjour,\n\nPrix : [montant] <HTVA>.\nCordialement", True)
+        self.assertEqual(h, '<html><body lang="fr"><p>Bonjour,</p><p>Prix : [montant] &lt;HTVA&gt;.<br>Cordialement</p><div>Cité</div></body></html>')
+        self.assertEqual(O.inserer_brouillon("> Cité", "Bonjour", False), "Bonjour\r\n\r\n> Cité")
+
+    def test_appliquer_retour_et_ouvrir_reponse(self):
+        class Dossier:
+            def __init__(s, nom): s.StoreID, s.EntryID = "S", nom
+        inbox, corbeille, clients = Dossier("inbox"), Dossier("corbeille"), Dossier("clients")
+
+        class Reponse:
+            BodyFormat = 2
+            HTMLBody = "<html><body><p>Cité</p></body></html>"
+            affichee = envoyee = False
+            def Display(s, modal=False): s.affichee = True
+            def Send(s): s.envoyee = True
+
+        class Item:
+            def __init__(s, parent): s.Parent, s.Categories, s.UnRead = parent, "", True
+            def Save(s): pass
+            def Reply(s): s.rep = Reponse(); return s.rep
+
+        items = {"e1": Item(corbeille), "e2": Item(clients), "e3": Item(inbox)}
+
+        class Cats(list):
+            def Add(s, nom, couleur): s.append(types.SimpleNamespace(Name=nom))
+        cats = Cats()
+
+        class NS:
+            Categories = cats
+            def GetItemFromID(s, ref):
+                if ref not in items:
+                    raise RuntimeError("introuvable")
+                return items[ref]
+            def GetDefaultFolder(s, n):
+                return {6: inbox, 3: corbeille}[n]
+
+        garde = O._namespace
+        self.addCleanup(setattr, O, "_namespace", garde)
+        O._namespace = lambda: NS()
+        for mid, ref in (("m1", "e1"), ("m2", "e2"), ("m3", "e3"), ("m4", "perdu")):
+            self.ins(mid, jours=1)
+            self.cx.execute("UPDATE messages SET source_type='outlook', source_ref=? WHERE message_id=?", (ref, mid))
+        self.ins("vieux", jours=60)
+        self.cx.execute("UPDATE messages SET source_type='outlook', source_ref='e1' WHERE message_id='vieux'")
+        self.cx.commit()
+        O.appliquer_retour(self.cfg, self.cx, M)
+        etats = dict(self.cx.execute("SELECT message_id, etat FROM messages").fetchall())
+        self.assertEqual(etats, {"m1": "traite", "m2": "traite", "m3": None, "m4": None, "vieux": None})
+        self.assertEqual([c.Name for c in cats], ["Traité IAMail"])
+
+        self.assertTrue(O.ouvrir_reponse("e3", "Bonjour,\n\n[montant]"))
+        rep = items["e3"].rep
+        self.assertTrue(rep.affichee); self.assertFalse(rep.envoyee)
+        self.assertEqual(rep.HTMLBody, "<html><body><p>Bonjour,</p><p>[montant]</p><p>Cité</p></body></html>")
+
+
 SOURCE_MAC = ("From: Paul Client <paul@client.be>\r\nTo: moi@ccl.be\r\n"
               "Subject: =?utf-8?q?Devis_r=C3=A9vis=C3=A9?=\r\n"
               "Date: Tue, 17 Nov 2026 10:00:00 +0100\r\nMessage-ID: <d1@client.be>\r\n"
@@ -1156,6 +1233,27 @@ class Brouillon(Base):
             st, b = req("POST", "/api/brouillon", {"id": "q2"})
             self.assertEqual((st, b["ok"]), (422, False))
             self.assertIsNone(self.cx.execute("SELECT etat FROM messages WHERE message_id='q2'").fetchone()[0])
+            # Agent Outlook sur ce poste : la réponse s'ouvre directement par COM
+            self.cfg["ia"] = {"fournisseur": "mistral", "cle": "x", "modele": "faux"}
+            self.cfg["collecteur"] = "outlook"
+            self.cx.execute("UPDATE messages SET source_type='outlook', source_ref='E-q2' WHERE message_id='q2'")
+            self.cx.commit()
+            ouverts = []
+            gardes = (sys.modules.get("collecteur_outlook"), O.disponible, O.ouvrir_reponse)
+            sys.modules["collecteur_outlook"] = O
+            O.disponible = lambda: True
+            O.ouvrir_reponse = lambda ref, corps: ouverts.append((ref, corps)) or True
+            try:
+                self.assertEqual(req("POST", "/api/brouillon", {"id": "q2"})[1]["client"], "outlook")
+                st, b = req("POST", "/api/repondre", {"id": "q2", "corps": "Relu."})
+                self.assertEqual((st, b["client"], ouverts), (200, "outlook", [("E-q2", "Relu.")]))
+                self.assertEqual(req("GET", "/api/sync/pour-client")[1]["a_repondre"], [])
+            finally:
+                O.disponible, O.ouvrir_reponse = gardes[1], gardes[2]
+                if gardes[0] is None:
+                    sys.modules.pop("collecteur_outlook", None)
+                else:
+                    sys.modules["collecteur_outlook"] = gardes[0]
             req("POST", "/api/relie", {"relie": True, "gesent": "https://gesent.test", "boites": ["moi@ccl.be"]})
             self.assertEqual(req("POST", "/api/brouillon", {"id": "q2"})[0], 409)   # GesEnt fait foi
         finally:
