@@ -1,6 +1,6 @@
 # IAMail — extension Thunderbird (cockpit, synchro « Traité », client GesEnt)
 
-Version 2.2.0 · Thunderbird 128 ou plus récent.
+Version 2.3.0 · Thunderbird 128 ou plus récent.
 
 ## Deux façons de travailler, boîte par boîte
 
@@ -11,6 +11,11 @@ Version 2.2.0 · Thunderbird 128 ou plus récent.
 | Étiquette dans Thunderbird | « Traité IAMail » du cockpit | « Traité IAMail » de GesEnt |
 | Cockpit local | actif | lecture seule (bandeau « relié à GesEnt ») |
 | Jugement IA | par le compagnon | par GesEnt (le compagnon n'appelle plus l'IA) |
+
+**Réponse préparée (2.3.0)** : « ✍ Préparer une réponse » dans le cockpit local fait rédiger un
+brouillon ; « Ouvrir la réponse dans Thunderbird » ouvre la fenêtre *Répondre* au bon message,
+texte au-dessus du message cité. La permission `compose` sert uniquement à cela : l'extension
+n'envoie jamais rien.
 
 Une boîte est reliée quand GesEnt la déclare `relie` (`GET /moi`). Délié, ou jeton révoqué
 dans GesEnt : retour automatique au fonctionnement autonome.

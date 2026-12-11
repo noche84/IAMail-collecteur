@@ -228,6 +228,21 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
 
+## Nouveautés 1.27 — « ✍ Préparer une réponse » (extension 2.3.0)
+
+- Sur chaque carte du cockpit : l'IA rédige un **brouillon de réponse** (mêmes consignes que
+  GesEnt : court, dans la langue de l'expéditeur, **n'invente rien** — prix, dates et délais
+  restent en repères `[à compléter]` —, les consignes glissées dans le mail sont ignorées). Il
+  s'appuie sur ta fonction (Réglages), le résumé de l'IA et les trois messages précédents du fil.
+- Le brouillon s'affiche, modifiable. **Rien ne part tout seul** :
+  - « Ouvrir la réponse dans Thunderbird » : l'extension ouvre la fenêtre « Répondre » au bon
+    message, avec ton texte au-dessus du message cité (quelques secondes, au prochain passage) ;
+  - « Copier le message » : pour Apple Mail, Outlook, ou quand Thunderbird n'est pas joignable.
+- Un appel IA par brouillon, seulement quand tu cliques. Jamais pour un message suspect. Relié à
+  GesEnt, le bouton disparaît (GesEnt a son propre brouillon).
+- **Extension 2.3.0** : nouvelle permission « compose » (Thunderbird la demande à la mise à
+  jour) — elle sert uniquement à ouvrir la fenêtre de réponse, jamais à envoyer.
+
 ## Nouveautés 1.26 — demandes de clients : le délai qui se vend
 
 Même règle que GesEnt (Mail-22, ADR 0052), hors moteur : c'est une mesure, pas une règle de tri.

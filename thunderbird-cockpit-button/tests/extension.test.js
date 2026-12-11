@@ -13,7 +13,8 @@ const attendre = ms => new Promise(r => setTimeout(r, ms));
 
 (async () => {
   const g = fauxGesEnt(), t = fauxThunderbird();
-  const compagnon = { appels: [], relie: null };
+  const compagnon = { appels: [], relie: null, aRepondre: [] };
+  const fenetres = [];
   const ecouteurs = {};
   const ecoute = nom => ({ addListener: f => { ecouteurs[nom] = f; } });
   const magasin = {};
@@ -32,6 +33,11 @@ const attendre = ms => new Promise(r => setTimeout(r, ms));
     alarms: { create: () => {}, onAlarm: ecoute("onAlarm") },
     action: { onClicked: ecoute("onClicked") },
     windows: { openDefaultBrowser: async () => {} }, tabs: { create: async () => {} },
+    compose: {
+      beginReply: async (id, type) => { const f = { id: fenetres.length + 1, message: id, type, details: { isPlainText: false, body: "<html><body><blockquote>Message cité</blockquote></body></html>" } }; fenetres.push(f); return { id: f.id }; },
+      getComposeDetails: async id => fenetres[id - 1].details,
+      setComposeDetails: async (id, d) => Object.assign(fenetres[id - 1].details, d),
+    },
     messages: {
       onNewMailReceived: ecoute("onNewMailReceived"), onUpdated: ecoute("onUpdated"), onDeleted: ecoute("onDeleted"), onMoved: ecoute("onMoved"),
       tags: { list: async () => t.etiquettes.map(e => ({ key: e.cle })), create: async (cle, nom, couleur) => { t.etiquettes.push({ cle, nom, couleur }); } },
@@ -54,7 +60,7 @@ const attendre = ms => new Promise(r => setTimeout(r, ms));
       const chemin = new URL(url).pathname;
       compagnon.appels.push([chemin, init.body ? JSON.parse(init.body) : null]);
       if (chemin === "/api/relie") compagnon.relie = JSON.parse(init.body);
-      if (chemin === "/api/sync/pour-client") return new Response(JSON.stringify({ etiquette: { cle: "iamail_traite", nom: "Traité IAMail", couleur: "#12b76a" }, a_marquer: [], a_demarquer: [] }));
+      if (chemin === "/api/sync/pour-client") return new Response(JSON.stringify({ etiquette: { cle: "iamail_traite", nom: "Traité IAMail", couleur: "#12b76a" }, a_marquer: [], a_demarquer: [], a_repondre: compagnon.aRepondre }));
       return new Response("{}");
     }
     return g.fetch(url, init);
@@ -146,6 +152,17 @@ const attendre = ms => new Promise(r => setTimeout(r, ms));
   const e4 = t.ajouter("acc1", mail({ id: "apres@exemple.be" }), new Date());
   await ecouteurs.onNewMailReceived({ accountId: "acc1", specialUse: ["inbox"] }, { id: null, messages: [enteteTb(e4.id)] });
   verif(!g.messages.has("7|apres@exemple.be") && (await ecouteurs.onMessage({ cmd: "etat" })).file === 0, "plus rien n'est envoyé à GesEnt");
+
+  console.log("6. Réponse préparée dans le cockpit");
+  compagnon.aRepondre = [{ id: "perso@exemple.be", corps: "Bonjour,\n\nVoici le devis : [montant] <TVAC>.\nCordialement" }];
+  compagnon.appels.length = 0;
+  for (const f of intervalles) f();
+  await attendre(100);
+  const f1 = fenetres[0];
+  verif(fenetres.length === 1 && f1.message === p.id && f1.type === "replyToSender", "fenêtre de réponse ouverte sur le bon message (répondre à l'expéditeur)");
+  verif(f1 && f1.details.body.startsWith("<html><body><p>Bonjour,</p><p>Voici le devis : [montant] &lt;TVAC&gt;.<br>Cordialement</p><blockquote>"), "brouillon au-dessus du message cité, HTML échappé");
+  verif(compagnon.appels.some(a => a[0] === "/api/sync/confirme" && (a[1].reponses_ouvertes || []).includes("perso@exemple.be")), "ouverture confirmée au compagnon");
+  verif(!("send" in messenger.compose) , "aucune fonction d'envoi utilisée");
 
   console.log(`\n${ok} vérification(s) réussie(s), ${ko} en échec`);
   process.exit(ko ? 1 : 0);
