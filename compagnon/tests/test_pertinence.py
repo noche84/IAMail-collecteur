@@ -970,5 +970,122 @@ class AppleMail(Base):
         self.assertIsNone(A.appliquer_retour(self.cfg, self.cx, M))
 
 
+class DemandesClients(Base):
+    """Demandes de clients : même règle que GesEnt (Mail-22, ADR 0052)."""
+
+    def setUp(self):
+        super().setUp()
+        self._tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"               # heures ouvrées comptées dans le fuseau du poste
+        time.tzset()
+        self.now = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)    # un jeudi
+
+    def tearDown(self):
+        if self._tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+        super().tearDown()
+
+    def demande(self, mid, quand, categorie="demande_devis", **k):
+        self.ins(mid, de=f"Client {mid} <{mid}@client.be>", sujet=f"Devis {mid}", categorie=categorie, **k)
+        self.cx.execute("UPDATE messages SET date_mail=? WHERE message_id=?", (quand.isoformat(), mid))
+        self.cx.commit()
+
+    def reponse(self, mid, quand, a=None):
+        self.cx.execute("INSERT INTO envoyes (message_id, date_envoi, a, sujet, cle_fil, in_reply_to, refs) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (f"r-{mid}-{quand.timestamp()}", quand.isoformat(), json.dumps([a or f"{mid}@client.be"]),
+                         f"Re: Devis {mid}", M._sujet_fil(f"Devis {mid}"), None, "[]"))
+        self.cx.commit()
+
+    def test_heures_ouvrees(self):
+        h = lambda a, b: M.heures_ouvrees(datetime(*a, tzinfo=timezone.utc), datetime(*b, tzinfo=timezone.utc))
+        self.assertEqual(h((2026, 12, 10, 9), (2026, 12, 10, 13)), 4.0)
+        self.assertEqual(h((2026, 12, 11, 16), (2026, 12, 14, 10)), 18.0)    # vendredi → lundi
+        self.assertEqual(h((2026, 12, 12, 11), (2026, 12, 14, 9)), 9.0)      # reçue un samedi
+        self.assertEqual(h((2026, 12, 10, 13), (2026, 12, 10, 9)), 0.0)
+
+    def test_perimetre(self):
+        n = self.now - timedelta(hours=3)
+        for mid, cat in (("a", "demande_devis"), ("b", "depannage"), ("c", "entretien"), ("d", "reclamation")):
+            self.demande(mid, n, cat)
+        self.demande("news", n, "newsletter")
+        self.demande("susp", n, suspect=1)
+        self.demande("masse", n, bulk=1, important=0)
+        self.demande("auto", n, expediteur_humain=0)
+        self.demande("copie", n, pour_moi=0)
+        # L'IA a le dernier mot sur la catégorie
+        self.demande("ia_oui", n, "autre"); self.juge("ia_oui", ia_categorie="demande_devis")
+        self.demande("ia_non", n); self.juge("ia_non", ia_categorie="newsletter")
+        self.assertEqual(M.demandes_clients(self.cx, 30, self.now)["total"]["recues"], 5)
+
+    def test_delai_median_et_objectif(self):
+        lun8 = datetime(2026, 12, 7, 8, tzinfo=timezone.utc)
+        self.demande("a", lun8); self.reponse("a", lun8 + timedelta(hours=2))
+        ven16 = datetime(2026, 12, 4, 16, tzinfo=timezone.utc)
+        self.demande("b", ven16); self.reponse("b", datetime(2026, 12, 7, 10, tzinfo=timezone.utc))
+        lun9 = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
+        self.demande("c", lun9); self.reponse("c", lun9 + timedelta(days=2)); self.reponse("c", lun9 + timedelta(days=3))
+        self.demande("tel", self.now - timedelta(hours=3), etat="traite")
+        # Une réponse à quelqu'un d'autre dans le même fil ne répond pas au client
+        self.demande("autre", self.now - timedelta(hours=3)); self.reponse("autre", self.now - timedelta(hours=1), a="julie@x.be")
+        t = M.demandes_clients(self.cx, 30, self.now)["total"]
+        self.assertEqual((t["recues"], t["repondues"], t["mediane"], t["moyenne"]), (5, 3, 18.0, 22.7))
+        self.assertEqual((t["dans_objectif"], t["sans_reponse_traitees"]), (2, 1))
+
+    def test_en_souffrance(self):
+        self.demande("ancienne", self.now - timedelta(days=5))
+        self.demande("limite", self.now - timedelta(days=2))
+        self.demande("47h", self.now - timedelta(days=2) + timedelta(hours=1))
+        self.demande("rep", self.now - timedelta(days=5)); self.reponse("rep", self.now - timedelta(days=4))
+        self.demande("traitee", self.now - timedelta(days=5), etat="traite")
+        self.demande("reportee", self.now - timedelta(days=5), etat="reporte")
+        self.demande("vieille", self.now - timedelta(days=31))
+        s = M.demandes_clients(self.cx, 30, self.now)["souffrance"]
+        self.assertEqual([d["id"] for d in s], ["ancienne", "limite"])
+        self.assertEqual(s[1]["attente_heures"], 48.0)
+        lundi = datetime(2026, 12, 14, 9, tzinfo=timezone.utc)
+        self.cx.execute("DELETE FROM messages"); self.cx.commit()
+        self.demande("vendredi", datetime(2026, 12, 11, 17, tzinfo=timezone.utc))
+        self.assertEqual(M.demandes_clients(self.cx, 30, lundi)["souffrance"], [])
+
+    def test_phrase_du_topo_identique_a_gesent(self):
+        court, complet = M.ajouter_demandes_en_souffrance("Bonjour.", "Bonjour.\n\nLa suite.",
+                                                          {"nombre": 1, "nom": "Marc Dupont", "sujet": "Devis toiture", "jours": 4})
+        self.assertEqual(complet, "Bonjour.\n\nUne demande de client attend une réponse depuis plus de deux jours "
+                                  "ouvrés : celle de Marc Dupont (« Devis toiture »), il y a 4 jours.\n\nLa suite.")
+        self.assertEqual(court, "Bonjour. Une demande de client attend votre réponse.")
+        self.assertEqual(M.ajouter_demandes_en_souffrance("a", "b", {"nombre": 0}), ("a", "b"))
+
+    def test_topo_et_api(self):
+        maintenant = datetime.now(timezone.utc)
+        self.demande("toit", maintenant - timedelta(days=5), de_adresse="Marc Dupont <marc@client.be>")
+        self.cx.execute("UPDATE messages SET de_adresse='Marc Dupont <marc@client.be>' WHERE message_id='toit'")
+        self.cx.commit()
+        t = M.elements_topo(self.cx, self.cfg)
+        self.assertEqual((t["demandes"]["nombre"], t["demandes"]["nom"]), (1, "Marc Dupont"))
+        court, complet, source = M.construire_script_topo(self.cfg, utiliser_ia=False)
+        self.assertEqual(source, "gabarit")
+        self.assertIn("Une demande de client attend une réponse depuis plus de deux jours ouvrés : celle de Marc Dupont", complet)
+        self.assertIn("Une demande de client attend votre réponse.", court)
+        srv = M.http.server.HTTPServer(("127.0.0.1", 0), M.faire_cockpit_handler(self.cfg))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_address[1]
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", "/api/demandes?jours=30", headers={"Host": f"127.0.0.1:{port}"})
+            r = c.getresponse()
+            corps = json.loads(r.read())
+            self.assertEqual(r.status, 200)
+            self.assertEqual([d["id"] for d in corps["souffrance"]], ["toit"])
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+            self.assertIn(b"chargerDemandes", c.getresponse().read())
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
