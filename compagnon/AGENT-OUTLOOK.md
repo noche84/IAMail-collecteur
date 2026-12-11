@@ -72,6 +72,22 @@ dans Outlook sort le mail du cockpit.
   comme sous Thunderbird.
 - Un mail déjà relevé (EntryID connu) n'est plus relu à chaque cycle.
 
-Reste à faire : une suppression ou un déplacement dans Outlook ne marque pas encore
-« traité » ; `appliquer_retour` interroge encore chaque item à chaque cycle.
+## Corrigé en 1.28 (toujours à valider sur un poste réel)
+
+- **Supprimé ou déplacé dans Outlook = traité** au cockpit, comme sous Thunderbird : le mail
+  est dans les Éléments supprimés, ou dans un dossier qui n'est pas relevé. Il reste à
+  l'archive (zéro perte). Un mail **introuvable** (Outlook fermé, hors ligne, suppression
+  définitive) n'est jamais pris pour un rangement : il reste à traiter.
+- `appliquer_retour` n'interroge plus que les mails des **30 derniers jours** et ceux dont
+  l'état n'est pas encore appliqué (au lieu de toute la boîte à chaque cycle).
+- **« ✍ Préparer une réponse »** : « Ouvrir la réponse dans Outlook » ouvre tout de suite la
+  fenêtre *Répondre* (`MailItem.Reply()` + `Display`), brouillon au-dessus du message cité
+  (HTML ou texte selon le format de la réponse). Jamais `Send` : l'utilisateur envoie lui-même.
+
+Points à vérifier en premier sur un poste : `Parent.StoreID/EntryID` d'un mail déplacé (boîtes
+Exchange en mode mis en cache), et l'avertissement de sécurité d'Outlook sur l'accès au corps
+(`HTMLBody`) si l'antivirus n'est pas reconnu.
+
+Reste à faire : le **client GesEnt** (protocole v1 : appairage, lots `.msg` + `champs`,
+synchro « Traité » par collecteur), comme l'extension Thunderbird 2.x.
 

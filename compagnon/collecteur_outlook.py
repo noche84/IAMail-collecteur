@@ -14,12 +14,13 @@ de retour-mail) est pure et testée sans Outlook.
 """
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
 from pathlib import Path
 
 CATEGORIE_TRAITE = "Traité IAMail"
+JOURS_RETOUR = 30     # retour-mail : on ne réinterroge que les mails récents (ou en attente)
 
 # Propriétés MAPI utiles (PropertyAccessor).
 PR_INTERNET_MESSAGE_ID = "http://schemas.microsoft.com/mapi/proptag/0x1035001F"
@@ -27,6 +28,8 @@ PR_TRANSPORT_HEADERS = "http://schemas.microsoft.com/mapi/proptag/0x007D001F"
 OL_MSG = 3            # olMSG : format .msg pour MailItem.SaveAs
 OL_FOLDER_INBOX = 6   # olFolderInbox
 OL_FOLDER_SENT = 5    # olFolderSentMail
+OL_FOLDER_DELETED = 3 # olFolderDeletedItems
+OL_FORMAT_HTML = 2    # olFormatHTML (BodyFormat)
 PR_IN_REPLY_TO_ID = "http://schemas.microsoft.com/mapi/proptag/0x1042001F"
 PR_INTERNET_REFERENCES = "http://schemas.microsoft.com/mapi/proptag/0x1039001F"
 
@@ -108,16 +111,26 @@ def est_courrier(classe_message):
 
 
 def decisions_retour(rows, categorie=CATEGORIE_TRAITE):
-    """À partir de lignes (message_id, source_ref, etat, tb_sync, a_categorie_dans_outlook),
-    renvoie les actions de retour-mail, SANS COM — pour pouvoir les tester.
-    Renvoie {marquer:[(mid,ref)], retirer:[(mid,ref)], rouvrir:[mid], traiter:[mid]}.
+    """À partir de lignes (message_id, source_ref, etat, tb_sync, a_categorie_dans_outlook
+    [, lieu]), renvoie les actions de retour-mail, SANS COM — pour pouvoir les tester.
+    Renvoie {marquer:[(mid,ref)], retirer:[(mid,ref)], rouvrir:[mid], traiter:[mid], ranges:[mid]}.
       - marquer : cockpit dit « traité », Outlook pas encore → poser étiquette + lu.
       - retirer : cockpit a rouvert, Outlook a encore l'étiquette → la retirer.
       - rouvrir : l'utilisateur a retiré l'étiquette dans Outlook → sortir du cockpit.
       - traiter : l'utilisateur a posé l'étiquette dans Outlook → traité au cockpit.
+      - ranges  : l'utilisateur a supprimé le mail ou l'a déplacé hors des dossiers relevés
+                  (lieu == "range") → traité au cockpit (il l'a géré à sa façon), comme sous
+                  Thunderbird. Un mail INTROUVABLE (lieu None : Outlook fermé, hors ligne…)
+                  n'est jamais pris pour un rangement.
     """
-    marquer, retirer, rouvrir, traiter = [], [], [], []
-    for mid, ref, etat, tb, a_cat in rows:
+    marquer, retirer, rouvrir, traiter, ranges = [], [], [], [], []
+    for row in rows:
+        mid, ref, etat, tb, a_cat = row[:5]
+        lieu = row[5] if len(row) > 5 else "suivi"
+        if lieu == "range":
+            if etat is None:
+                ranges.append(mid)
+            continue                              # plus dans la boîte : rien à y écrire
         traite_cockpit = (etat == "traite")
         applique = (tb == "traite")
         if traite_cockpit and not applique and ref:
@@ -128,7 +141,31 @@ def decisions_retour(rows, categorie=CATEGORIE_TRAITE):
             rouvrir.append(mid)
         if (a_cat is True) and not traite_cockpit and not applique:
             traiter.append(mid)                   # l'utilisateur a posé l'étiquette
-    return {"marquer": marquer, "retirer": retirer, "rouvrir": rouvrir, "traiter": traiter}
+    return {"marquer": marquer, "retirer": retirer, "rouvrir": rouvrir, "traiter": traiter,
+            "ranges": ranges}
+
+
+def lieu_item(id_dossier, ids_suivis, id_corbeille):
+    """'suivi' (dans un dossier relevé), 'range' (corbeille ou autre dossier) ou None
+    (inconnu). Pur : les identifiants de dossiers (StoreID/EntryID) sont lus par l'appelant."""
+    if not id_dossier:
+        return None
+    if id_dossier == id_corbeille:
+        return "range"
+    return "suivi" if id_dossier in ids_suivis else "range"
+
+
+def inserer_brouillon(corps_reponse, brouillon, html):
+    """Place le brouillon AU-DESSUS du message cité d'une réponse Outlook (même règle que
+    l'extension Thunderbird). HTML : texte échappé, paragraphes, juste après <body…>."""
+    if not html:
+        return brouillon + "\r\n\r\n" + (corps_reponse or "")
+    import html as _h
+    import re
+    paras = re.split(r"\n{2,}", brouillon.replace("\r\n", "\n"))
+    bloc = "<p>" + "</p><p>".join(_h.escape(p, quote=False).replace("\n", "<br>") for p in paras) + "</p>"
+    b = corps_reponse or ""
+    return re.sub(r"<body[^>]*>", lambda m: m.group(0) + bloc, b, count=1, flags=re.I) if re.search(r"<body[^>]*>", b, re.I) else bloc + b
 
 
 # ───────────────────────── Adaptateur COM (Windows seulement) ─────────────────────────
@@ -401,19 +438,30 @@ def appliquer_retour(cfg, cx, C):
     cockpit → Outlook (étiquette + lu) et Outlook → cockpit (étiquette posée/retirée)."""
     ns = _namespace()
     _assurer_categorie(ns)
+    # Bornage : les 30 derniers jours, plus tout ce qui attend encore d'être appliqué —
+    # interroger chaque item de toute la boîte à chaque cycle était trop lent.
+    depuis = (datetime.now(timezone.utc) - timedelta(days=JOURS_RETOUR)).isoformat()
     rows = cx.execute(
         "SELECT message_id, source_ref, etat, tb_sync FROM messages "
-        "WHERE source_type='outlook' AND source_ref IS NOT NULL").fetchall()
-    # État Outlook courant (étiquette présente ?) par item, pour les décisions.
+        "WHERE source_type='outlook' AND source_ref IS NOT NULL "
+        "AND (date_mail >= ? OR COALESCE(etat,'') != COALESCE(tb_sync,''))", (depuis,)).fetchall()
+    try:
+        suivis = {_id_dossier(f) for f in _dossiers_a_relever(ns, cfg)}
+        corbeille = _id_dossier(ns.GetDefaultFolder(OL_FOLDER_DELETED))
+    except Exception:
+        suivis, corbeille = set(), None
+    # État Outlook courant (étiquette présente ? toujours dans un dossier relevé ?).
     enrichies = []
     for mid, ref, etat, tb in rows:
-        a_cat = None
+        a_cat, lieu = None, None
         if ref:
             try:
-                a_cat = _a_categorie(ns.GetItemFromID(ref))
+                it = ns.GetItemFromID(ref)
+                a_cat = _a_categorie(it)
+                lieu = lieu_item(_id_dossier(it.Parent), suivis, corbeille) if suivis else "suivi"
             except Exception:
-                a_cat = None
-        enrichies.append((mid, ref, etat, tb, a_cat))
+                a_cat, lieu = None, None
+        enrichies.append((mid, ref, etat, tb, a_cat, lieu))
     d = decisions_retour(enrichies)
 
     for mid, ref in d["marquer"]:
@@ -444,5 +492,28 @@ def appliquer_retour(cfg, cx, C):
     for mid in d["traiter"]:
         cx.execute("UPDATE messages SET etat='traite', tb_sync='traite' "
                    "WHERE message_id=? AND (etat IS NULL OR etat!='traite')", (mid,))
+    for mid in d["ranges"]:
+        # Supprimé ou déplacé dans Outlook : traité au cockpit ; le mail reste à l'archive.
+        cx.execute("UPDATE messages SET etat='traite' WHERE message_id=? AND etat IS NULL", (mid,))
     cx.commit()
     return d
+
+
+def _id_dossier(dossier):
+    try:
+        return f"{dossier.StoreID}|{dossier.EntryID}"
+    except Exception:
+        return None
+
+
+def ouvrir_reponse(entry_id, brouillon):
+    """Ouvre la fenêtre « Répondre » d'Outlook sur ce mail, brouillon au-dessus du message
+    cité. N'ENVOIE RIEN : la fenêtre s'affiche, l'utilisateur relit et envoie lui-même."""
+    ns = _namespace()
+    rep = ns.GetItemFromID(entry_id).Reply()
+    if int(getattr(rep, "BodyFormat", 0) or 0) == OL_FORMAT_HTML:
+        rep.HTMLBody = inserer_brouillon(rep.HTMLBody, brouillon, True)
+    else:
+        rep.Body = inserer_brouillon(rep.Body, brouillon, False)
+    rep.Display(False)
+    return True

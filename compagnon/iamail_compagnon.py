@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.27.0"
+VERSION = "1.28.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -2948,6 +2948,26 @@ Règles :
 Format de réponse : {"objet": "…", "corps": "…"}"""
 
 
+def _reponse_outlook(cfg, db, mid):
+    """EntryID Outlook du message si la réponse peut s'ouvrir directement dans Outlook
+    (agent Outlook sur ce poste, message relevé par lui) ; sinon None."""
+    if _collecteur(cfg) != "outlook" or not mid:
+        return None
+    try:
+        import collecteur_outlook as outlook
+        if not outlook.disponible():
+            return None
+    except Exception:
+        return None
+    cx = _ouvrir_db(db)
+    try:
+        r = cx.execute("SELECT source_ref FROM messages WHERE message_id=? AND source_type='outlook'",
+                       (mid,)).fetchone()
+    finally:
+        cx.close()
+    return r[0] if r and r[0] else None
+
+
 def rediger_brouillon(cfg, cx, mid):
     """Brouillon de réponse au message 'mid' : {'objet', 'corps'}. ValueError (message
     lisible) si l'IA n'est pas configurée, si le message est introuvable ou suspect, ou si
@@ -3733,14 +3753,25 @@ def faire_cockpit_handler(cfg):
                 finally:
                     cx.close()
                 vu = etat_extension["at"]
-                self._json({"ok": True, **b, "thunderbird": bool(vu and time.time() - vu < 120)})
+                client = ("outlook" if _reponse_outlook(cfg, db, mid) else
+                          "thunderbird" if (vu and time.time() - vu < 120) else None)
+                self._json({"ok": True, **b, "client": client, "thunderbird": client == "thunderbird"})
             elif self.path == "/api/repondre":
                 # Ouvrir la fenêtre de réponse de Thunderbird, préremplie : rien ne part seul.
                 corps = str(c.get("corps") or "").strip()
                 if not mid or not corps or len(corps) > 10000:
                     return self._json({"ok": False, "message": "brouillon vide"}, 400)
+                ref = _reponse_outlook(cfg, db, mid)
+                if ref:
+                    # Agent Outlook : même processus, fenêtre ouverte tout de suite (COM).
+                    try:
+                        import collecteur_outlook as outlook
+                        outlook.ouvrir_reponse(ref, corps)
+                    except Exception as e:
+                        return self._json({"ok": False, "message": f"Outlook n'a pas ouvert la réponse ({e}) : copie le message."}, 502)
+                    return self._json({"ok": True, "client": "outlook"})
                 a_repondre[mid] = {"corps": corps, "at": time.time()}
-                self._json({"ok": True})
+                self._json({"ok": True, "client": "thunderbird"})
             elif self.path == "/api/ouvrir":
                 cx = _ouvrir_db(db)
                 row = cx.execute("SELECT fichier_eml FROM messages WHERE message_id=?",
@@ -3918,7 +3949,7 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
   <div class="intro">Proposé par l'IA, <b>jamais envoyé tout seul</b> : complète les repères [entre crochets], relis, puis envoie depuis ton logiciel de messagerie.</div>
   <label for="b-objet">Objet</label><input type="text" id="b-objet" maxlength="250">
   <label for="b-corps">Message</label><textarea id="b-corps" style="min-height:220px"></textarea>
-  <div class="btns"><button class="pri" id="b-tb">Ouvrir la réponse dans Thunderbird</button>
+  <div class="btns"><button class="pri" id="b-tb">Ouvrir la réponse</button>
     <button id="b-copier">Copier le message</button><button id="b-fermer">Fermer</button></div>
   <div class="aide" id="b-etat"></div>
 </dialog>
@@ -4083,10 +4114,11 @@ async function preparerReponse(it,bouton){
   const d=document.getElementById('dlgrep');
   document.getElementById('b-objet').value=r.objet;document.getElementById('b-corps').value=r.corps;
   const tb=document.getElementById('b-tb'),etat=document.getElementById('b-etat');
-  tb.style.display=r.thunderbird?'':'none';
-  etat.textContent=r.thunderbird?'':'Thunderbird n\\'est pas joignable (extension IAMail) : copie le message, puis réponds depuis ton logiciel.';
+  const nomClient={thunderbird:'Thunderbird',outlook:'Outlook'}[r.client]||'';
+  tb.style.display=r.client?'':'none';tb.textContent='Ouvrir la réponse dans '+nomClient;
+  etat.textContent=r.client?'':'Ton logiciel de messagerie n\\'est pas joignable d\\'ici : copie le message, puis réponds depuis ton logiciel.';
   tb.onclick=async()=>{const x=await api('/api/repondre',{id:it.id,corps:document.getElementById('b-corps').value});
-    etat.textContent=x.ok?'✓ La fenêtre de réponse s\\'ouvre dans Thunderbird d\\'ici quelques secondes, avec ce texte au-dessus du message cité.':(x.message||'Impossible.');};
+    etat.textContent=x.ok?(x.client==='outlook'?'✓ La fenêtre de réponse est ouverte dans Outlook, avec ce texte au-dessus du message cité.':'✓ La fenêtre de réponse s\\'ouvre dans Thunderbird d\\'ici quelques secondes, avec ce texte au-dessus du message cité.'):(x.message||'Impossible.');};
   document.getElementById('b-copier').onclick=async()=>{const t=document.getElementById('b-corps');
     try{await navigator.clipboard.writeText(t.value);}catch(e){t.select();document.execCommand('copy');}
     etat.textContent='✓ Copié. Colle-le dans ta réponse.';};
