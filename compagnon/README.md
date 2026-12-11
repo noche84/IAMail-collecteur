@@ -184,6 +184,7 @@ directement dans la page.
 python3 iamail_compagnon.py --config config.json stats
 python3 iamail_compagnon.py --config config.json search "facture"
 python3 iamail_compagnon.py --config config.json topo        # aperçu déterministe
+python3 iamail_compagnon.py --config config.json demandes    # demandes de clients : délai, en souffrance
 ```
 
 ## Index SQLite
@@ -226,6 +227,24 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
+
+## Nouveautés 1.26 — demandes de clients : le délai qui se vend
+
+Même règle que GesEnt (Mail-22, ADR 0052), hors moteur : c'est une mesure, pas une règle de tri.
+
+- **Demande de client** = catégorie `demande_devis`, `depannage`, `entretien` ou `reclamation`
+  (celle de l'IA si elle a jugé, sinon celle des règles), écrite par une personne ; jamais un
+  suspect, la masse non importante ou un message reçu en copie.
+- **Délai** = de la réception à la **première** réponse à ce client (dossier Envoyés), en
+  **heures ouvrées** : le samedi et le dimanche ne comptent pas. Médiane, moyenne, part en 24 h.
+- **En souffrance** = sans réponse, ni traitée ni reportée, depuis au moins 48 heures ouvrées et
+  depuis moins de 30 jours. Un mail du vendredi soir n'est pas en souffrance le lundi matin.
+- **Cockpit** : bandeau « 📨 Demandes de clients » sous l'en-tête (délai médian sur 30 jours,
+  nombre en souffrance) ; un clic déplie la liste, un nom ouvre le mail dans le client.
+- **Topo** : une phrase juste après le résumé (« 2 demandes de clients attendent une réponse
+  depuis plus de deux jours ouvrés, la plus ancienne de… ») et une dans le topo court — même
+  texte que GesEnt, ajoutée après la rédaction (l'entrée IA ne change pas).
+- `GET /api/demandes?jours=30` et commande `demandes`.
 
 ## Nouveautés 1.25 — lu / non lu fiable, IA bornée au récent
 
