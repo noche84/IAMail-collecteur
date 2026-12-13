@@ -99,24 +99,32 @@ jobs:
           $ErrorActionPreference = "Stop"
           powershell -NoProfile -ExecutionPolicy Bypass -File empaquetage\installer-windows.ps1 `
             -Exe compagnon\dist\iamail.exe -Adresses Test@Exemple.be -Cle cle-de-test
-          if ($LASTEXITCODE) { throw "installeur en échec ($LASTEXITCODE)" }
+          if ($LASTEXITCODE) { throw "installeur en echec ($LASTEXITCODE)" }
           $chemin = Join-Path $env:LOCALAPPDATA "IAMail\config.json"
           python -I -c "import json,sys; c=json.load(open(sys.argv[1], encoding='utf-8')); assert c['collecteur']=='outlook', c['collecteur']; assert c['mes_adresses']==['test@exemple.be'], c['mes_adresses']; assert c['mbox_sources']==[], c['mbox_sources']; assert c['ia']['fournisseur']=='mistral'; assert ':' in c['dossier_destination'] and not c['dossier_destination'].startswith('/'), c['dossier_destination']; print('config OK')" $chemin
           if ($LASTEXITCODE) { throw "config.json incorrecte" }
-          if ([Environment]::GetEnvironmentVariable("MISTRAL_API_KEY", "User") -ne "cle-de-test") { throw "clé non enregistrée" }
+          if ([Environment]::GetEnvironmentVariable("MISTRAL_API_KEY", "User") -ne "cle-de-test") { throw "cle non enregistree" }
           $ok = $false
           foreach ($i in 1..60) {
             try { $r = Invoke-WebRequest "http://127.0.0.1:8740/" -UseBasicParsing -TimeoutSec 5; if ($r.StatusCode -eq 200) { $ok = $true; break } } catch { }
             Start-Sleep -Seconds 2
           }
-          if (-not $ok) { throw "le cockpit ne répond pas après l'installation" }
+          if (-not $ok) { throw "le cockpit ne repond pas apres l'installation" }
           Write-Host "cockpit OK"
           # Mise à jour par-dessus (relance) : la config est gardée.
           powershell -NoProfile -ExecutionPolicy Bypass -File empaquetage\installer-windows.ps1 -Exe compagnon\dist\iamail.exe
-          if ($LASTEXITCODE) { throw "mise à jour en échec" }
+          if ($LASTEXITCODE) { throw "mise a jour en echec" }
+          # La mise à jour doit relancer le compagnon.
+          $ok = $false
+          foreach ($i in 1..60) {
+            try { $r = Invoke-WebRequest "http://127.0.0.1:8740/" -UseBasicParsing -TimeoutSec 5; if ($r.StatusCode -eq 200) { $ok = $true; break } } catch { }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ok) { throw "cockpit muet apres la mise a jour" }
+          Write-Host "cockpit OK apres mise a jour"
           powershell -NoProfile -ExecutionPolicy Bypass -File empaquetage\desinstaller-windows.ps1
           Start-Sleep -Seconds 2
-          if (Get-Process iamail -ErrorAction SilentlyContinue) { throw "compagnon toujours actif après désinstallation" }
+          if (Get-Process iamail -ErrorAction SilentlyContinue) { throw "compagnon toujours actif apres desinstallation" }
           [Environment]::SetEnvironmentVariable("MISTRAL_API_KEY", $null, "User")
 
       - name: Nommer l'exécutable
