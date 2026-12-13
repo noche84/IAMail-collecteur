@@ -38,13 +38,14 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.28.0"
+VERSION = "1.29.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -81,7 +82,9 @@ def charger_config(chemin):
             f"Lancez d'abord :  python3 {Path(__file__).name} init --config {p}"
         )
     cfg = dict(CONFIG_DEFAUT)
-    cfg.update(json.loads(p.read_text(encoding="utf-8")))
+    # utf-8-sig : un config.json enregistré par le Bloc-notes ou PowerShell 5 commence
+    # par un BOM, que json.loads refuse.
+    cfg.update(json.loads(p.read_text(encoding="utf-8-sig")))
     cfg["_chemin_config"] = str(p)
     if not cfg["dossier_staging"] or not cfg["dossier_destination"]:
         raise SystemExit(
@@ -946,6 +949,24 @@ def _collecteur(cfg):
     return {"mail": "applemail", "applemail": "applemail", "mailmac": "applemail"}.get(c, c)
 
 
+def completer_adresses_outlook(cfg, outlook):
+    """Poste Outlook : si « mes_adresses » est vide, on les prend dans les comptes Outlook
+    et on les écrit dans la config — le collègue n'a rien à saisir pour que « à moi /
+    en copie » fonctionne dès la première relève. Jamais d'écrasement d'une liste saisie."""
+    if cfg.get("mes_adresses"):
+        return []
+    try:
+        adresses = outlook.adresses_du_profil()
+    except Exception as e:
+        print(f"[{NOM}] Outlook : adresses du profil illisibles ({e})", file=sys.stderr)
+        return []
+    if adresses:
+        enregistrer_reglages(cfg, {"utilisateur": cfg.get("utilisateur") or {},
+                                   "mes_adresses": adresses})
+        print(f"[{NOM}] Outlook : adresses détectées et enregistrées : {', '.join(adresses)}")
+    return adresses
+
+
 def cmd_import(args):
     cfg = charger_config(args.config)
     cx = connexion(cfg["base_sqlite"])
@@ -956,6 +977,7 @@ def cmd_import(args):
             if not outlook.disponible():
                 raise SystemExit("Collecteur Outlook : pywin32 introuvable "
                                  "(installe-le, ou lance sur un poste Windows avec Outlook).")
+            completer_adresses_outlook(cfg, outlook)
             faits, doublons = outlook.relever(cfg, cx, sys.modules[__name__],
                                               limite=args.limite)
             print(f"[{NOM}] Outlook : {faits} nouveau(x), {doublons} déjà connu(s).")
@@ -3248,7 +3270,7 @@ def enregistrer_reglages(cfg, donnees):
     (écriture atomique) et met à jour la config en mémoire. Renvoie True si
     'mes_adresses' a changé (le tri déterministe « à moi / en copie » est à refaire)."""
     chemin = Path(cfg.get("_chemin_config") or "config.json")
-    brut = json.loads(chemin.read_text(encoding="utf-8")) if chemin.exists() else {}
+    brut = json.loads(chemin.read_text(encoding="utf-8-sig")) if chemin.exists() else {}
     u = donnees.get("utilisateur") or {}
     util = {k: str(u.get(k) or "").strip()[:(1500 if k == "profil" else 120)]
             for k in ("nom", "fonction", "profil")}
@@ -3277,7 +3299,7 @@ def _effacer_profil_a_rejuger(cfg):
     cfg["profil_a_rejuger"] = False
     chemin = Path(cfg.get("_chemin_config") or "")
     if chemin.is_file():
-        brut = json.loads(chemin.read_text(encoding="utf-8"))
+        brut = json.loads(chemin.read_text(encoding="utf-8-sig"))
         brut.pop("profil_a_rejuger", None)
         tmp = chemin.with_suffix(chemin.suffix + ".tmp")
         tmp.write_text(json.dumps(brut, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -3970,7 +3992,7 @@ document.getElementById('audio').onclick=async()=>{
     document.getElementById('toposource').textContent=r.source==='ia'?"rédigé par l'IA":'gabarit local (IA indisponible)';
     document.getElementById('barreaudio').style.display='';
     if(r.ok&&r.url){const l=document.getElementById('lecteur');l.src=r.url;l.play().catch(()=>{});}
-    else{alert('Pas de voix : '+(r.erreur||'')+"\\nInstalle espeak-ng (sudo apt install espeak-ng). Le texte du topo reste lisible.");}
+    else{alert('Pas de voix : '+(r.erreur||'')+"\\nLe texte du topo reste lisible.");}
   }catch(e){alert('Erreur: '+e);} finally{b.textContent='🔊 Topo audio';b.disabled=false;}
 };
 const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -4719,6 +4741,76 @@ def construire_script_topo(cfg, par_case=5, utiliser_ia=True):
         cx.close()
 
 
+# Voix intégrée de Windows (System.Speech, aucune installation) : les postes des collègues
+# n'ont pas espeak-ng. Chemins et texte passés par l'environnement et un fichier UTF-8,
+# jamais dans la ligne de commande (guillemets, accents).
+TTS_WINDOWS = (
+    "Add-Type -AssemblyName System.Speech;"
+    "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+    "$v=$s.GetInstalledVoices()|Where-Object{$_.Enabled -and $_.VoiceInfo.Culture.Name -like 'fr*'}"
+    "|Select-Object -First 1;"
+    "if($v){$s.SelectVoice($v.VoiceInfo.Name)};"
+    "$s.Rate=[int]$env:IAMAIL_TTS_DEBIT;"
+    "$s.SetOutputToWaveFile($env:IAMAIL_TTS_WAV);"
+    "$s.Speak([IO.File]::ReadAllText($env:IAMAIL_TTS_TEXTE,[Text.Encoding]::UTF8));"
+    "$s.Dispose()")
+
+
+def _est_windows():
+    return os.name == "nt"
+
+
+def _debit_sapi(vitesse):
+    """Mots/minute façon espeak (150 = normal) → débit SAPI (-10…10, 0 = normal)."""
+    try:
+        return max(-10, min(10, round((int(vitesse) - 150) / 20)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _tts_windows(texte, wav, tts):
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as f:
+        f.write(texte)
+    try:
+        env = dict(os.environ, IAMAIL_TTS_WAV=str(wav), IAMAIL_TTS_TEXTE=f.name,
+                   IAMAIL_TTS_DEBIT=str(_debit_sapi(tts.get("vitesse", 150))))
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                        "Bypass", "-Command", TTS_WINDOWS], env=env, check=True,
+                       capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    finally:
+        try:
+            os.unlink(f.name)
+        except OSError:
+            pass
+
+
+def _voix_mac_francaise():
+    try:
+        r = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=20)
+    except Exception:
+        return ""
+    for ligne in r.stdout.splitlines():
+        m = re.match(r"^(.+?)\s+(fr[_-][A-Z]{2})\b", ligne)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _tts_macos(texte, wav, tts):
+    voix = tts.get("voix_mac") or _voix_mac_francaise()
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as f:
+        f.write(texte)
+    try:
+        subprocess.run(["say", "-o", str(wav), "--file-format=WAVE", "--data-format=LEI16@22050",
+                        "-f", f.name] + (["-v", voix] if voix else []),
+                       check=True, capture_output=True)
+    finally:
+        try:
+            os.unlink(f.name)
+        except OSError:
+            pass
+
+
 def generer_audio(texte, cfg, sortie):
     """Synthèse vocale locale (espeak-ng par défaut, piper si configuré). Renvoie (chemin, erreur)."""
     tts = cfg.get("tts", {})
@@ -4733,11 +4825,16 @@ def generer_audio(texte, cfg, sortie):
                            input=texte.encode("utf-8"), check=True, capture_output=True)
         else:
             exe = shutil.which("espeak-ng") or shutil.which("espeak")
-            if not exe:
+            if exe:
+                subprocess.run([exe, "-v", tts.get("voix", "fr"),
+                                "-s", str(tts.get("vitesse", 150)), "-w", wav, texte],
+                               check=True, capture_output=True)
+            elif _est_windows():
+                _tts_windows(texte, wav, tts)
+            elif sys.platform == "darwin" and shutil.which("say"):
+                _tts_macos(texte, wav, tts)
+            else:
                 return None, "aucun moteur de synthèse (installe espeak-ng : sudo apt install espeak-ng)"
-            subprocess.run([exe, "-v", tts.get("voix", "fr"),
-                            "-s", str(tts.get("vitesse", 150)), "-w", wav, texte],
-                           check=True, capture_output=True)
     except Exception as e:
         return None, str(e)
     # Convertit en mp3 (plus léger, pour le téléphone) si ffmpeg est là.

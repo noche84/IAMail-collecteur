@@ -21,6 +21,10 @@ from pathlib import Path
 
 CATEGORIE_TRAITE = "Traité IAMail"
 JOURS_RETOUR = 30     # retour-mail : on ne réinterroge que les mails récents (ou en attente)
+# Relève : la boîte est parcourue du plus récent au plus ancien ; après ce nombre de mails
+# déjà connus d'affilée, le reste est déjà archivé → on s'arrête (sinon chaque cycle
+# reparcourait des dizaines de milliers d'items COM). Le tout premier passage lit tout.
+ARRET_APRES_CONNUS = 200
 
 # Propriétés MAPI utiles (PropertyAccessor).
 PR_INTERNET_MESSAGE_ID = "http://schemas.microsoft.com/mapi/proptag/0x1035001F"
@@ -35,6 +39,17 @@ PR_INTERNET_REFERENCES = "http://schemas.microsoft.com/mapi/proptag/0x1039001F"
 
 
 # ───────────────────────── Logique pure (testable sans COM) ─────────────────────────
+def nettoyer_adresses(brutes):
+    """Adresses SMTP du profil : minuscules, dédoublonnées, ordre conservé ; les
+    adresses Exchange internes (« /o=ExchangeLabs/… ») et les vides sont écartées."""
+    out = []
+    for a in brutes or []:
+        a = str(a or "").strip().lower()
+        if "@" in a and not a.startswith("/") and a not in out:
+            out.append(a)
+    return out
+
+
 def message_id_depuis(brut, recu_iso, de_adresse, sujet):
     """Message-ID : chevrons retirés si présent ; sinon 'synth-' + 32 hex de
     sha256(date reçue | adresse | objet). Même esprit que le collecteur mbox."""
@@ -365,19 +380,25 @@ def relever(cfg, cx, C, limite=None):
         except Exception:
             pass
         n = 0
+        connus_d_affilee = 0
         for item in items:
+            if refs and connus_d_affilee >= ARRET_APRES_CONNUS:
+                break                       # le reste de la boîte est déjà archivé
             try:
                 if not est_courrier(str(getattr(item, "MessageClass", "") or "IPM.Note")):
                     continue
                 if str(getattr(item, "EntryID", "") or "") in refs:
                     doublons += 1
+                    connus_d_affilee += 1
                     continue
                 v = lire_mailitem(item)
             except Exception:
                 continue
             if v["message_id"] in vus:
                 doublons += 1
+                connus_d_affilee += 1
                 continue
+            connus_d_affilee = 0
             eml_bytes = construire_eml(v)
             dt = v["recu_iso"][:10].replace("-", "/") or datetime.now().strftime("%Y/%m")
             dossier_dest = dest_root / dt
@@ -412,6 +433,30 @@ def relever(cfg, cx, C, limite=None):
                 break
     cx.commit()
     return faits, doublons
+
+
+def adresses_du_profil():
+    """Adresses SMTP des comptes configurés dans Outlook (le collègue n'a rien à saisir) :
+    Account.SmtpAddress, et pour Exchange l'adresse principale de l'utilisateur courant."""
+    ns = _namespace()
+    brutes = []
+    try:
+        for compte in ns.Accounts:
+            try:
+                brutes.append(compte.SmtpAddress)
+            except Exception:
+                pass
+            try:
+                brutes.append(compte.CurrentUser.AddressEntry.GetExchangeUser().PrimarySmtpAddress)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        brutes.append(ns.CurrentUser.AddressEntry.GetExchangeUser().PrimarySmtpAddress)
+    except Exception:
+        pass
+    return nettoyer_adresses(brutes)
 
 
 def _assurer_categorie(ns):

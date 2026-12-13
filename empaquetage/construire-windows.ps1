@@ -1,4 +1,4 @@
-# Exécutable autonome IAMail pour Windows, AVEC l'agent Outlook (COM via pywin32).
+﻿# Exécutable autonome IAMail pour Windows, AVEC l'agent Outlook (COM via pywin32).
 # À lancer SUR Windows (build non croisé) :
 #   powershell -ExecutionPolicy Bypass -File empaquetage\construire-windows.ps1
 # Prérequis : Python 3 ; les dépendances sont installées automatiquement ci-dessous.
