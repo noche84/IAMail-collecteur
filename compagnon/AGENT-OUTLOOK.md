@@ -18,22 +18,18 @@ en tant que l'utilisateur sur son Outlook local (conforme à la contrainte GDPR 
 
 ## Activer
 
-Dans la config (`%LOCALAPPDATA%\IAMail\config.json`) :
+Rien à éditer : `installer-windows.cmd` (ou `installer-windows.ps1`) détecte Outlook
+classique, écrit une config Windows prête (`"collecteur": "outlook"`, archive dans
+`%USERPROFILE%\IAMail\Archive`, base dans `%LOCALAPPDATA%\IAMail`) et pose le démarrage
+automatique **caché**. Au premier passage, les adresses du compte (`mes_adresses`) sont lues
+dans Outlook et enregistrées ; une liste déjà saisie n'est jamais écrasée. Pas à pas pour
+les postes : `empaquetage/DEPLOIEMENT-WINDOWS.md`.
 
-```json
-{
-  "collecteur": "outlook",
-  "outlook_dossiers": [],            // vide = Boîte de réception ; sinon ["Compte/Dossier", …]
-  "dossier_destination": "C:/Users/<toi>/IAMail/Archive",
-  "base_sqlite": "C:/Users/<toi>/IAMail/index.sqlite3",
-  "mes_adresses": ["prenom.nom@embuild.be"],
-  "ia": { "fournisseur": "mock" }    // ou "mistral" + MISTRAL_API_KEY
-}
-```
+Réglages utiles dans `%LOCALAPPDATA%\IAMail\config.json` : `outlook_dossiers` (vide = Boîte
+de réception ; sinon `["Compte/Dossier", …]`).
 
-Puis l'installeur Windows (`empaquetage\installer-windows.ps1`) pose le tout en
-démarrage automatique **caché**. Le compagnon relève, classe et applique le retour-mail
-à chaque cycle.
+Relève : la boîte est parcourue du plus récent au plus ancien ; après 200 mails déjà connus
+d'affilée, le cycle s'arrête (le premier passage, lui, archive toute la boîte).
 
 ## Construire
 

@@ -195,8 +195,8 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 ## Tourner en tâche de fond
 - **Linux/Mac** : lancer `watch` via un service (systemd, launchd) ou un simple
   `nohup … &`.
-- **Windows (à venir)** : tâche planifiée ou service ; c'est aussi là que se
-  branchera l'agent Outlook.
+- **Windows** : `installer-windows.cmd` (démarrage de session caché, agent Outlook
+  inclus) — voir `empaquetage/DEPLOIEMENT-WINDOWS.md`.
 
 ## Limites de la v1
 - L'archive de masse (10 000+ mails historiques) reste bornée côté Thunderbird
@@ -227,6 +227,21 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
+
+## Nouveautés 1.29 — postes Windows « clé sur porte »
+
+- **Installeur Windows prêt à l'emploi** : Outlook classique détecté (sinon Thunderbird),
+  config Windows écrite sans BOM, clé IA par `-Cle`, variable ou `cle-ia.txt`, icône sur le
+  bureau, `installer-windows.cmd` pour un double-clic. Les scripts `.ps1` sont en UTF-8 avec
+  BOM : Windows PowerShell 5 les lisait en ANSI et le tiret « — » cassait l'installeur.
+- **Adresses détectées dans Outlook** au premier passage (jamais d'écrasement d'une liste
+  saisie) : « à moi / en copie » fonctionne sans rien saisir.
+- **Relève Outlook légère** : arrêt après 200 mails déjà connus d'affilée.
+- **Topo audio sans espeak-ng** : voix intégrée de Windows (System.Speech, voix française
+  choisie d'office) et `say` sur macOS.
+- Config lue en `utf-8-sig` : un `config.json` retouché au Bloc-notes reste lisible.
+- CI : l'installeur Windows est exécuté de bout en bout sous PowerShell 5 (config, clé,
+  cockpit qui répond, mise à jour, désinstallation).
 
 ## Nouveautés 1.28 — agent Outlook : réponse préparée, rangements
 

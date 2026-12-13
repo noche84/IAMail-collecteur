@@ -940,6 +940,95 @@ class OutlookReponseEtRangements(Base):
         self.assertEqual(rep.HTMLBody, "<html><body><p>Bonjour,</p><p>[montant]</p><p>Cité</p></body></html>")
 
 
+class DeploiementPoste(Base):
+    """1.29 : poste Outlook prêt sans rien saisir ; relève légère à chaque cycle."""
+
+    def test_adresses_nettoyees(self):
+        self.assertEqual(O.nettoyer_adresses(["Paul@CCL.be", "", None, "paul@ccl.be",
+                                              "/o=ExchangeLabs/ou=x/cn=paul", "p2@ccl.be"]),
+                         ["paul@ccl.be", "p2@ccl.be"])
+
+    def test_adresses_detectees_puis_jamais_ecrasees(self):
+        brut = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        brut["mes_adresses"] = []
+        brut["utilisateur"] = {"nom": "Paul", "fonction": "Comptable", "profil": "Factures."}
+        self.cfg_path.write_text(json.dumps(brut), encoding="utf-8")
+        cfg = M.charger_config(self.cfg_path)
+        faux = types.SimpleNamespace(adresses_du_profil=lambda: ["paul@ccl.be"])
+        self.assertEqual(M.completer_adresses_outlook(cfg, faux), ["paul@ccl.be"])
+        relu = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(relu["mes_adresses"], ["paul@ccl.be"])
+        self.assertEqual(relu["utilisateur"]["fonction"], "Comptable")   # profil intact
+        self.assertNotIn("profil_a_rejuger", relu)                       # rien à rejuger
+        autre = types.SimpleNamespace(adresses_du_profil=lambda: ["autre@ccl.be"])
+        self.assertEqual(M.completer_adresses_outlook(M.charger_config(self.cfg_path), autre), [])
+        self.assertEqual(json.loads(self.cfg_path.read_text())["mes_adresses"], ["paul@ccl.be"])
+
+    def test_config_avec_bom(self):
+        texte = self.cfg_path.read_text(encoding="utf-8")
+        self.cfg_path.write_bytes(b"\xef\xbb\xbf" + texte.encode("utf-8"))   # Bloc-notes / PowerShell 5
+        self.assertEqual(M.charger_config(self.cfg_path)["mes_adresses"], ["moi@ccl.be"])
+
+    def test_releve_s_arrete_apres_les_connus(self):
+        lus = []
+
+        class Item:
+            MessageClass = "IPM.Note"
+            def __init__(s, i): s._i = i
+            @property
+            def EntryID(s):
+                lus.append(s._i)
+                return f"e{s._i}"
+
+        class Items(list):
+            def Sort(s, *a): pass
+
+        class NS:
+            def GetDefaultFolder(s, n):
+                return types.SimpleNamespace(Items=Items(Item(i) for i in range(1000)))
+
+        for i in range(1000):
+            self.cx.execute("INSERT INTO messages (message_id, source_ref, source_type) "
+                            "VALUES (?,?,'outlook')", (f"m{i}", f"e{i}"))
+        self.cx.commit()
+        garde = O._namespace
+        self.addCleanup(setattr, O, "_namespace", garde)
+        O._namespace = lambda: NS()
+        faits, doublons = O.relever(self.cfg, self.cx, M)
+        self.assertEqual((faits, doublons), (0, O.ARRET_APRES_CONNUS))
+        self.assertEqual(len(lus), O.ARRET_APRES_CONNUS)
+
+
+    def test_voix_windows_sans_espeak(self):
+        appels = []
+
+        def faux_run(cmd, **k):
+            appels.append((cmd, k))
+            Path(k["env"]["IAMAIL_TTS_WAV"]).write_bytes(b"RIFF")
+            self.assertEqual(Path(k["env"]["IAMAIL_TTS_TEXTE"]).read_text(encoding="utf-8"),
+                             "Bonjour Paul, trois mails « urgents ».")
+            return types.SimpleNamespace(returncode=0)
+
+        gardes = (M.shutil.which, M.subprocess.run, M._est_windows)
+        def remettre():
+            M.shutil.which, M.subprocess.run, M._est_windows = gardes
+        self.addCleanup(remettre)
+        M.shutil.which = lambda n: None                  # ni espeak, ni ffmpeg
+        M.subprocess.run = faux_run
+        M._est_windows = lambda: True
+        sortie = str(Path(self.tmp.name) / "topo.wav")
+        chemin, err = M.generer_audio("Bonjour Paul, trois mails « urgents ».",
+                                      {"tts": {"vitesse": 190}}, sortie)
+        remettre()
+        self.assertEqual((chemin, err), (sortie, None))
+        cmd, k = appels[0]
+        self.assertEqual(cmd[0], "powershell")
+        self.assertIn("System.Speech", cmd[-1])
+        self.assertEqual(k["env"]["IAMAIL_TTS_DEBIT"], "2")
+        self.assertFalse(Path(k["env"]["IAMAIL_TTS_TEXTE"]).exists())   # fichier texte nettoyé
+        self.assertEqual((M._debit_sapi(150), M._debit_sapi(9999), M._debit_sapi("x")), (0, 10, 0))
+
+
 SOURCE_MAC = ("From: Paul Client <paul@client.be>\r\nTo: moi@ccl.be\r\n"
               "Subject: =?utf-8?q?Devis_r=C3=A9vis=C3=A9?=\r\n"
               "Date: Tue, 17 Nov 2026 10:00:00 +0100\r\nMessage-ID: <d1@client.be>\r\n"

@@ -28,13 +28,14 @@ la priorité sur la copie embarquée (pratique quand GesEnt publie une nouvelle 
 |----|----------|
 | Linux | `bash empaquetage/installer-linux.sh` |
 | macOS | `bash empaquetage/installer-macos.sh` |
-| Windows | `powershell -ExecutionPolicy Bypass -File empaquetage\installer-windows.ps1` |
+| Windows | double-clic sur `installer-windows.cmd` (ou `powershell -ExecutionPolicy Bypass -File installer-windows.ps1 [-Cle …] [-Adresses …]`) — fiche pas à pas : `DEPLOIEMENT-WINDOWS.md` |
 
 L'installeur :
 - copie l'exécutable (Linux : `~/.local/bin` ; macOS : `~/Library/Application
   Support/IAMail` ; Windows : `%LOCALAPPDATA%\IAMail`) ;
-- crée une **config** à personnaliser (boîte, adresses, dossiers) et un fichier de
-  **clé IA** privé (facultatif — sans clé, mode dégradé sans IA) ;
+- crée une **config** (macOS/Linux : à personnaliser ; Windows : **prête à l'emploi** —
+  Outlook classique détecté, chemins Windows, adresses lues dans Outlook au premier
+  passage) et enregistre la **clé IA** (facultative — sans clé, tri par les règles seules) ;
 - installe le **démarrage automatique caché** (Linux : service utilisateur systemd ;
   macOS : LaunchAgent ; Windows : dossier Démarrage + lanceur `.vbs` sans fenêtre) ;
 - ajoute un raccourci **« Cockpit IAMail »** (ouvre http://127.0.0.1:8740/).
