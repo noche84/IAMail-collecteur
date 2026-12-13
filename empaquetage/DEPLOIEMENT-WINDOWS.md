@@ -45,6 +45,8 @@ terme → vérifier que l'antivirus du poste est à jour (Defender suffit).
 - [ ] « ✍ Préparer une réponse » → « Ouvrir la réponse dans Outlook » ouvre la fenêtre Répondre, rien
       n'est envoyé.
 - [ ] Topo audio : la voix française de Windows lit le topo.
+- [ ] « 🚫 Indésirable » sur une pub → elle part dans « Courrier indésirable » d'Outlook ;
+      « Pas un spam » (vue Masse) → elle revient en Boîte de réception.
 
 Problème : le journal du compagnon n'est pas visible (lancé caché) ; pour voir ce qu'il
 dit, fermer le processus `iamail.exe` dans le Gestionnaire des tâches puis lancer dans un

@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.29.0"
+VERSION = "1.30.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -1420,6 +1420,9 @@ COLONNES_ANALYSE = {
     "corrige_at": "TEXT",   # jugement corrigé à la main dans le cockpit : jamais rejugé d'office
     "precision": "TEXT",    # réponse de l'utilisateur à la question de l'IA (moteur 2.4)
     "precision_at": "TEXT",
+    # Courrier indésirable (1.30) : NULL, a_deplacer → deplace (dans le dossier Indésirables
+    # du client), a_restaurer → refuse (« Pas un spam » : plus jamais déplacé d'office).
+    "spam": "TEXT",
 }
 
 
@@ -2808,8 +2811,42 @@ CASES_COCKPIT = [("agenda", "Agenda — aujourd'hui et demain"),
 # reste (catégorie, résumé), mais ces dates ne font jamais remonter un vieux mail.
 _SQL_A_FROID = "(ia_at IS NOT NULL AND julianday(ia_at) - julianday(date_mail) > 14)"
 
-_SQL_MASSE = ("(COALESCE(bulk,0)=1 AND COALESCE(important,0)=0 "
-              "AND (ia_source IS NULL OR ia_source='erreur'))")
+_SQL_MASSE = ("((COALESCE(bulk,0)=1 AND COALESCE(important,0)=0 "
+              "AND (ia_source IS NULL OR ia_source='erreur')) "
+              "OR COALESCE(spam,'') IN ('a_deplacer','deplace'))")
+
+# Courrier indésirable : déplacé d'office dans le dossier Indésirables du client quand
+# l'IA (jamais les règles seules) le juge spam ou hameçonnage, sauf si les règles l'ont
+# marqué « important » (argent, sécurité, commande… : jamais enterré), si l'utilisateur
+# l'a corrigé ou a dit « Pas un spam », ou s'il est déjà traité. Zéro perte : le mail reste
+# à l'archive IAMail, et « Pas un spam » le remet dans la Boîte de réception.
+CATEGORIES_INDESIRABLES = ("spam", "hameconnage")
+SPAM_JOURS = 14
+SPAM_CACHES = ("a_deplacer", "deplace")
+
+
+def selectionner_spams(cx, jours=SPAM_JOURS, maintenant=None):
+    """Marque 'a_deplacer' les indésirables récents (voir ci-dessus). Renvoie leur nombre."""
+    depuis = ((maintenant or datetime.now(timezone.utc)) - timedelta(days=jours)).isoformat()
+    n = cx.execute(
+        "UPDATE messages SET spam='a_deplacer' WHERE spam IS NULL AND etat IS NULL "
+        "AND ia_categorie IN (" + ",".join("?" * len(CATEGORIES_INDESIRABLES)) + ") "
+        "AND COALESCE(ia_source,'') NOT IN ('', 'erreur', 'mock') "
+        "AND COALESCE(important,0)=0 AND corrige_at IS NULL AND date_mail >= ?",
+        (*CATEGORIES_INDESIRABLES, depuis)).rowcount
+    cx.commit()
+    return n
+
+
+def marquer_spam(cx, mid, oui):
+    """Choix de l'utilisateur au cockpit : « 🚫 Indésirable » ou « Pas un spam »."""
+    if oui:
+        cx.execute("UPDATE messages SET spam='a_deplacer' WHERE message_id=? "
+                   "AND COALESCE(spam,'') NOT IN ('a_deplacer','deplace')", (mid,))
+    else:
+        cx.execute("UPDATE messages SET spam=CASE WHEN spam='deplace' THEN 'a_restaurer' "
+                   "ELSE 'refuse' END WHERE message_id=?", (mid,))
+    cx.commit()
 
 
 def _ext_json(v):
@@ -3086,12 +3123,12 @@ def cockpit_liste(db, vue="atraiter", non_lus=False, depuis=None, infos=None, jo
     cols = ["id", "de", "sujet", "date", "resume", "tache", "echeance", "ia_urgence",
             "question", "non_lu", "ia_source", "urgence", "pour_moi", "important",
             "ia_action", "justification", "ia_extensions", "raison", "corrige_at",
-            "precision", "expediteur_humain", "bulk"]
+            "precision", "expediteur_humain", "bulk", "spam"]
     rows = cx.execute(
         f"""SELECT message_id, de_adresse, sujet, date_mail, ia_resume, ia_tache,
             ia_echeance, ia_urgence, ia_question, non_lu, ia_source, urgence, pour_moi,
             important, ia_action, ia_justification, ia_extensions, raison, corrige_at,
-            precision, expediteur_humain, bulk
+            precision, expediteur_humain, bulk, spam
             FROM messages WHERE {' AND '.join(conds)} ORDER BY date_mail DESC
             {'LIMIT 500' if vue == 'masse' else ''}""",
         params).fetchall()
@@ -3643,12 +3680,21 @@ def faire_cockpit_handler(cfg):
                     "AND (etat IS NULL OR etat!='traite') "
                     "AND message_id NOT LIKE 'sansid:%' "
                     "AND message_id NOT LIKE 'synth-%'").fetchall()]
+                spam_a_deplacer = [r[0] for r in cx.execute(
+                    "SELECT message_id FROM messages WHERE spam='a_deplacer' "
+                    "AND COALESCE(source_type,'thunderbird')='thunderbird' "
+                    "AND message_id NOT LIKE 'sansid:%' AND message_id NOT LIKE 'synth-%'").fetchall()]
+                spam_a_restaurer = [r[0] for r in cx.execute(
+                    "SELECT message_id FROM messages WHERE spam='a_restaurer' "
+                    "AND COALESCE(source_type,'thunderbird')='thunderbird' "
+                    "AND message_id NOT LIKE 'sansid:%' AND message_id NOT LIKE 'synth-%'").fetchall()]
                 cx.close()
                 etat_extension["at"] = time.time()
                 for k in [k for k, v in a_repondre.items() if time.time() - v["at"] > 600]:
                     a_repondre.pop(k, None)   # jamais pris en 10 min : abandonné (rien ne part seul)
                 self._json({"etiquette": ETIQUETTE_TRAITE,
                             "a_marquer": a_marquer, "a_demarquer": a_demarquer,
+                            "spam_a_deplacer": spam_a_deplacer, "spam_a_restaurer": spam_a_restaurer,
                             "a_repondre": [{"id": k, "corps": v["corps"]} for k, v in a_repondre.items()]})
             else:
                 self._json({"erreur": "inconnu"}, 404)
@@ -3668,7 +3714,7 @@ def faire_cockpit_handler(cfg):
                 etat_relie.update(enregistrer_relie(cfg, c))
                 return self._json({"ok": True, **etat_relie})
             ecritures = ("/api/preciser", "/api/corriger", "/api/reglages", "/api/action",
-                         "/api/sync/confirme", "/api/sync/depuis-client", "/api/brouillon", "/api/repondre")
+                         "/api/sync/confirme", "/api/sync/depuis-client", "/api/brouillon", "/api/repondre", "/api/spam")
             if etat_relie["relie"] and (self.path in ecritures
                                         or (self.path == "/api/rejuger" and not c.get("compter"))):
                 # Relié à GesEnt : GesEnt fait foi, le cockpit local est en lecture seule.
@@ -3765,6 +3811,11 @@ def faire_cockpit_handler(cfg):
                 cx.commit()
                 cx.close()
                 self._json({"ok": True})
+            elif self.path == "/api/spam":
+                cx = _ouvrir_db(db)
+                marquer_spam(cx, mid, bool(c.get("oui")))
+                cx.close()
+                self._json({"ok": True})
             elif self.path == "/api/brouillon":
                 # Rédigé à la demande (coûte un appel IA) ; jamais envoyé.
                 cx = _ouvrir_db(db)
@@ -3815,6 +3866,12 @@ def faire_cockpit_handler(cfg):
                     cx.execute("UPDATE messages SET tb_sync='traite' WHERE message_id=?", (i,))
                 for i in demarques:
                     cx.execute("UPDATE messages SET tb_sync=NULL WHERE message_id=?", (i,))
+                for i in c.get("spam_deplaces") or []:
+                    cx.execute("UPDATE messages SET spam='deplace' WHERE message_id=? "
+                               "AND spam='a_deplacer'", (i,))
+                for i in c.get("spam_restaures") or []:
+                    cx.execute("UPDATE messages SET spam='refuse', etat=NULL, tb_sync=NULL "
+                               "WHERE message_id=? AND spam='a_restaurer'", (i,))
                 cx.commit()
                 cx.close()
                 self._json({"ok": True})
@@ -4003,6 +4060,11 @@ const freqBadge=it=> it.actif
   ? '<span class="badge" title="expéditeur fréquent et récent">✉️ écrit souvent</span>'
   : (it.freq>=5?`<span class="badge" title="${it.freq} messages reçus">✉️ ${it.freq} mails</span>`:'');
 
+const spamBadge=it=>['a_deplacer','deplace'].includes(it.spam)
+  ? `<span class="badge" title="Rangé dans « Indésirables » de ton logiciel de mail (toujours archivé)">🚫 indésirable${it.spam==='a_deplacer'?' (rangement en cours)':''}</span>`:'';
+const spamBtn=it=>['a_deplacer','deplace'].includes(it.spam)
+  ? '<button class="mini" data-a="pas_spam" title="Le remettre dans la Boîte de réception ; il ne sera plus rangé d’office">Pas un spam</button>'
+  : '<button class="mini" data-a="spam" title="Le ranger dans « Indésirables » de ton logiciel de mail (il reste archivé)">🚫 Indésirable</button>';
 function btns(it){
   const rem=state.vue==='reporte'
     ? `<button data-a="remettre">Remettre à traiter</button>`
@@ -4015,7 +4077,7 @@ function btns(it){
      <button class="pri" data-a="ouvrir">Ouvrir l'email</button>
      <button data-a="brouillon" title="L'IA prépare une réponse ; tu la relis et l'envoies toi-même">✍ Préparer une réponse</button>
      <button data-a="deleguer">Déléguer…</button>
-     <button class="ok" data-a="traite">Traité</button>${rem}${corr}</div>`;
+     <button class="ok" data-a="traite">Traité</button>${rem}${corr}${spamBtn(it)}</div>`;
 }
 function brancher(el,it){el.querySelectorAll('button').forEach(b=>b.onclick=()=>action(it,b.dataset.a,el,b));
   const champ=el.querySelector('.prec input');
@@ -4045,7 +4107,7 @@ function carte(it){
   const why=it.justification?`<div class="why">${esc(it.justification)}</div>`:'';
   d.innerHTML=`<div class="tache">${esc(titre)}${ech}${evBadge(it)}${nl}</div>${res}
    ${it.sujet&&it.sujet!==titre?`<div class="sujet">${esc(it.sujet)}</div>`:''}
-   <div class="meta">${esc(it.de)} · ${esc(it.date_txt)} ${freqBadge(it)}${quiBadge(it)}${attBadge}${repBadge}${srcBadge(it)}</div>${why}${q}${btns(it)}`;
+   <div class="meta">${esc(it.de)} · ${esc(it.date_txt)} ${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${attBadge}${repBadge}${srcBadge(it)}</div>${why}${q}${btns(it)}`;
   brancher(d,it);return d;
 }
 function groupe(items){
@@ -4066,7 +4128,7 @@ function groupe(items){
     const r=document.createElement('div');r.className='item row';r.style.border='0';r.style.margin='0';r.style.borderRadius='0';
     r.classList.remove('haute','normale');
     const nl=it.non_lu===1?'<span class="badge">non lu</span>':'';
-    r.innerHTML=`<div class="who">${esc(it.de)} — ${esc(it.tache||it.resume||it.sujet)}${evBadge(it)}${nl} ${freqBadge(it)}${quiBadge(it)}${srcBadge(it)}</div>${btns(it)}`;
+    r.innerHTML=`<div class="who">${esc(it.de)} — ${esc(it.tache||it.resume||it.sujet)}${evBadge(it)}${nl} ${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${srcBadge(it)}</div>${btns(it)}`;
     brancher(r,it);g.appendChild(r);
   }
   return g;
@@ -4077,6 +4139,7 @@ async function actionGroupe(items,a,g){
   g.remove();total-=items.length;maj();
 }
 async function action(it,a,el,bouton){
+  if(a==='spam'||a==='pas_spam'){await api('/api/spam',{id:it.id,oui:a==='spam'});charger();return;}
   if(['plus','moins','pas_pour_moi','pour_moi'].includes(a)){await api('/api/corriger',{id:it.id,quoi:a});charger();return;}
   if(a==='preciser'){
     const champ=el.querySelector('.prec input');
@@ -4894,6 +4957,18 @@ def pipeline_once(cfg_path, utiliser_ia=True, ia_max=20):
             print(f"[{NOM}] (IA) {e}")
         except Exception as e:
             print(f"[{NOM}] IA: {e}")
+    try:
+        cfg_s = charger_config(cfg_path)
+        if not lire_relie(cfg_s)["relie"]:          # relié : GesEnt décide
+            cx = connexion(cfg_s["base_sqlite"])
+            try:
+                n = selectionner_spams(cx)
+                if n:
+                    print(f"[{NOM}] {n} courrier(s) indésirable(s) à ranger dans « Indésirables »")
+            finally:
+                cx.close()
+    except Exception as e:
+        print(f"[{NOM}] indésirables : {e}")
     # Retour-mail Outlook / Apple Mail : l'agent applique « Traité » (étiquette ou
     # drapeau + lu) et relit les changements faits dans le client — en direct, même
     # processus, pas d'extension.

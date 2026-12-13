@@ -228,6 +228,22 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
 
+## Nouveautés 1.30 — courrier indésirable rangé dans le client
+
+- Un mail que l'IA juge **spam ou hameçonnage** (jamais les règles seules, jamais le mode
+  bouchon) est rangé dans le dossier **Indésirables** du logiciel de mail : Outlook
+  (« Courrier indésirable »), Thunderbird (extension 2.4.0, marqué indésirable pour son
+  filtre) et Apple Mail (boîte Indésirables / Junk / Spam du compte). Seuls les 14 derniers
+  jours sont concernés.
+- Jamais rangé d'office : un mail marqué **important** par les règles (argent, sécurité,
+  commande… — une vraie alerte bancaire reste en Boîte de réception), un mail corrigé à la
+  main, un mail déjà traité, ou un mail pour lequel on a dit « Pas un spam ».
+- Cockpit : les indésirables quittent « À traiter » et apparaissent dans **Masse** avec le
+  badge 🚫 ; **« Pas un spam »** les remet en Boîte de réception (et ils ne seront plus rangés
+  d'office) ; **« 🚫 Indésirable »** range à la main n'importe quel mail.
+- Zéro perte : le mail reste à l'archive IAMail (.eml), rien n'est supprimé.
+- Relié à GesEnt : rien n'est rangé localement (GesEnt fait foi).
+
 ## Nouveautés 1.29 — postes Windows « clé sur porte »
 
 - **Installeur Windows prêt à l'emploi** : Outlook classique détecté (sinon Thunderbird),

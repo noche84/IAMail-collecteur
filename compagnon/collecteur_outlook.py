@@ -33,6 +33,7 @@ OL_MSG = 3            # olMSG : format .msg pour MailItem.SaveAs
 OL_FOLDER_INBOX = 6   # olFolderInbox
 OL_FOLDER_SENT = 5    # olFolderSentMail
 OL_FOLDER_DELETED = 3 # olFolderDeletedItems
+OL_FOLDER_JUNK = 23   # olFolderJunk (Courrier indésirable)
 OL_FORMAT_HTML = 2    # olFormatHTML (BodyFormat)
 PR_IN_REPLY_TO_ID = "http://schemas.microsoft.com/mapi/proptag/0x1042001F"
 PR_INTERNET_REFERENCES = "http://schemas.microsoft.com/mapi/proptag/0x1039001F"
@@ -483,12 +484,14 @@ def appliquer_retour(cfg, cx, C):
     cockpit → Outlook (étiquette + lu) et Outlook → cockpit (étiquette posée/retirée)."""
     ns = _namespace()
     _assurer_categorie(ns)
+    appliquer_spam(ns, cx)
     # Bornage : les 30 derniers jours, plus tout ce qui attend encore d'être appliqué —
     # interroger chaque item de toute la boîte à chaque cycle était trop lent.
     depuis = (datetime.now(timezone.utc) - timedelta(days=JOURS_RETOUR)).isoformat()
     rows = cx.execute(
         "SELECT message_id, source_ref, etat, tb_sync FROM messages "
         "WHERE source_type='outlook' AND source_ref IS NOT NULL "
+        "AND COALESCE(spam,'') NOT IN ('a_deplacer','deplace') "
         "AND (date_mail >= ? OR COALESCE(etat,'') != COALESCE(tb_sync,''))", (depuis,)).fetchall()
     try:
         suivis = {_id_dossier(f) for f in _dossiers_a_relever(ns, cfg)}
@@ -542,6 +545,39 @@ def appliquer_retour(cfg, cx, C):
         cx.execute("UPDATE messages SET etat='traite' WHERE message_id=? AND etat IS NULL", (mid,))
     cx.commit()
     return d
+
+
+def appliquer_spam(ns, cx):
+    """Courrier indésirable : 'a_deplacer' → dossier « Courrier indésirable » d'Outlook ;
+    'a_restaurer' (« Pas un spam ») → Boîte de réception. Move() rend un nouvel EntryID :
+    on le garde pour retrouver le mail. Rien n'est supprimé (le .eml reste à l'archive)."""
+    faits = {"deplaces": [], "restaures": []}
+    rows = cx.execute("SELECT message_id, source_ref, spam FROM messages WHERE source_type='outlook' "
+                      "AND source_ref IS NOT NULL AND spam IN ('a_deplacer','a_restaurer')").fetchall()
+    if not rows:
+        return faits
+    try:
+        indesirables = ns.GetDefaultFolder(OL_FOLDER_JUNK)
+        reception = ns.GetDefaultFolder(OL_FOLDER_INBOX)
+    except Exception:
+        return faits
+    for mid, ref, spam in rows:
+        try:
+            it = ns.GetItemFromID(ref)
+            if spam == "a_deplacer":
+                nouveau = it.Move(indesirables)
+                cx.execute("UPDATE messages SET spam='deplace', source_ref=? WHERE message_id=?",
+                           (str(getattr(nouveau, "EntryID", "") or ref), mid))
+                faits["deplaces"].append(mid)
+            else:
+                nouveau = it.Move(reception)
+                cx.execute("UPDATE messages SET spam='refuse', etat=NULL, source_ref=? "
+                           "WHERE message_id=?", (str(getattr(nouveau, "EntryID", "") or ref), mid))
+                faits["restaures"].append(mid)
+        except Exception:
+            pass                                  # Outlook fermé, mail introuvable : au prochain cycle
+    cx.commit()
+    return faits
 
 
 def _id_dossier(dossier):

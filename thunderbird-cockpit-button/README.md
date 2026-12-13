@@ -1,6 +1,6 @@
 # IAMail — extension Thunderbird (cockpit, synchro « Traité », client GesEnt)
 
-Version 2.3.0 · Thunderbird 128 ou plus récent.
+Version 2.4.0 · Thunderbird 128 ou plus récent.
 
 ## Deux façons de travailler, boîte par boîte
 
@@ -11,6 +11,11 @@ Version 2.3.0 · Thunderbird 128 ou plus récent.
 | Étiquette dans Thunderbird | « Traité IAMail » du cockpit | « Traité IAMail » de GesEnt |
 | Cockpit local | actif | lecture seule (bandeau « relié à GesEnt ») |
 | Jugement IA | par le compagnon | par GesEnt (le compagnon n'appelle plus l'IA) |
+
+**Courrier indésirable (2.4.0)** : ce que le cockpit local range comme indésirable (spam ou
+hameçonnage jugé par l'IA, ou « 🚫 Indésirable » cliqué) est marqué *indésirable* et déplacé
+dans le dossier Indésirables du compte ; « Pas un spam » le remet en Boîte de réception.
+Jamais supprimé. Permission ajoutée : `messagesMove` (Thunderbird la demande à la mise à jour).
 
 **Réponse préparée (2.3.0)** : « ✍ Préparer une réponse » dans le cockpit local fait rédiger un
 brouillon ; « Ouvrir la réponse dans Thunderbird » ouvre la fenêtre *Répondre* au bon message,

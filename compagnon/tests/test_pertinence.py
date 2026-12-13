@@ -542,6 +542,20 @@ class Serveur(Base):
         r = c.getresponse()
         return r.status, dict(r.getheaders()), r.read()
 
+    def test_indesirables_extension(self):
+        ext = {"Origin": "moz-extension://abc-123"}
+        self.ins("pub@x.example", jours=1); self.juge("pub@x.example", ia_categorie="spam")
+        M.selectionner_spams(self.cx)
+        b = json.loads(self.req("GET", "/api/sync/pour-client", **ext)[2])
+        self.assertEqual(b["spam_a_deplacer"], ["pub@x.example"])
+        self.req("POST", "/api/sync/confirme", {"spam_deplaces": ["pub@x.example"]}, **ext)
+        self.assertEqual(self.cx.execute("SELECT spam FROM messages WHERE message_id='pub@x.example'").fetchone()[0], "deplace")
+        self.assertEqual(self.req("POST", "/api/spam", {"id": "pub@x.example", "oui": False})[0], 200)
+        b = json.loads(self.req("GET", "/api/sync/pour-client", **ext)[2])
+        self.assertEqual((b["spam_a_deplacer"], b["spam_a_restaurer"]), ([], ["pub@x.example"]))
+        self.req("POST", "/api/sync/confirme", {"spam_restaures": ["pub@x.example"]}, **ext)
+        self.assertEqual(self.cx.execute("SELECT spam FROM messages WHERE message_id='pub@x.example'").fetchone()[0], "refuse")
+
     def test_origines(self):
         ici = f"http://127.0.0.1:{self.port}"
         self.assertEqual(self.req("GET", "/api/liste")[0], 200)
@@ -1027,6 +1041,86 @@ class DeploiementPoste(Base):
         self.assertEqual(k["env"]["IAMAIL_TTS_DEBIT"], "2")
         self.assertFalse(Path(k["env"]["IAMAIL_TTS_TEXTE"]).exists())   # fichier texte nettoyé
         self.assertEqual((M._debit_sapi(150), M._debit_sapi(9999), M._debit_sapi("x")), (0, 10, 0))
+
+
+class Indesirables(Base):
+    """1.30 : le spam jugé par l'IA est rangé dans « Indésirables » du client, jamais supprimé."""
+
+    def etat(self, mid):
+        return self.cx.execute("SELECT spam FROM messages WHERE message_id=?", (mid,)).fetchone()[0]
+
+    def test_selection(self):
+        for mid, cat, k in (("pub", "spam", {}), ("arnaque", "hameconnage", {}),
+                            ("banque", "hameconnage", {"important": 1}),   # argent/sécurité : jamais rangé
+                            ("vieux", "spam", {"jours": 30}), ("normal", "autre", {}),
+                            ("corrige", "spam", {}), ("traite", "spam", {}), ("bouchon", "spam", {})):
+            self.ins(mid, jours=k.pop("jours", 1), **k)
+            self.juge(mid, ia_categorie=cat)
+        self.cx.execute("UPDATE messages SET corrige_at='x' WHERE message_id='corrige'")
+        self.cx.execute("UPDATE messages SET etat='traite' WHERE message_id='traite'")
+        self.cx.execute("UPDATE messages SET ia_source='mock' WHERE message_id='bouchon'")
+        self.ins("regles"); self.cx.execute("UPDATE messages SET categorie='spam' WHERE message_id='regles'")
+        self.cx.commit()
+        self.assertEqual(M.selectionner_spams(self.cx), 2)
+        ranges = {r[0] for r in self.cx.execute("SELECT message_id FROM messages WHERE spam='a_deplacer'")}
+        self.assertEqual(ranges, {"pub", "arnaque"})
+        # Cockpit : hors de « À traiter », visibles dans « Masse » avec leur état.
+        items = lambda vue: {y["id"]: y for x in M.cockpit_liste(self.cfg["base_sqlite"], vue)
+                             for y in x["items"]}
+        self.assertFalse(set(items("atraiter")) & {"pub", "arnaque"})
+        self.assertIn("normal", items("atraiter"))
+        masse = items("masse")
+        self.assertEqual(masse["pub"]["spam"], "a_deplacer")
+        # « Pas un spam » avant rangement : plus jamais sélectionné.
+        M.marquer_spam(self.cx, "pub", False)
+        self.assertEqual(self.etat("pub"), "refuse")
+        self.assertEqual(M.selectionner_spams(self.cx), 0)
+        # Après rangement : à remettre en Boîte de réception.
+        self.cx.execute("UPDATE messages SET spam='deplace' WHERE message_id='arnaque'"); self.cx.commit()
+        M.marquer_spam(self.cx, "arnaque", False)
+        self.assertEqual(self.etat("arnaque"), "a_restaurer")
+        # Rangé à la main depuis le cockpit.
+        M.marquer_spam(self.cx, "normal", True)
+        self.assertEqual(self.etat("normal"), "a_deplacer")
+
+    def test_outlook(self):
+        class Item:
+            def __init__(s, ref): s.ref = ref
+            def Move(s, dossier):
+                s.ou = dossier
+                return types.SimpleNamespace(EntryID=s.ref + "-" + dossier)
+        items = {"e1": Item("e1"), "e2": Item("e2")}
+
+        class NS:
+            def GetDefaultFolder(s, n): return {23: "junk", 6: "inbox"}[n]
+            def GetItemFromID(s, ref): return items[ref]
+        for mid, ref, sp in (("m1", "e1", "a_deplacer"), ("m2", "e2", "a_restaurer")):
+            self.ins(mid, jours=1)
+            self.cx.execute("UPDATE messages SET source_type='outlook', source_ref=?, spam=? "
+                            "WHERE message_id=?", (ref, sp, mid))
+        self.cx.commit()
+        f = O.appliquer_spam(NS(), self.cx)
+        self.assertEqual(f, {"deplaces": ["m1"], "restaures": ["m2"]})
+        self.assertEqual((items["e1"].ou, items["e2"].ou), ("junk", "inbox"))
+        rows = dict((r[0], r[1:]) for r in self.cx.execute(
+            "SELECT message_id, spam, source_ref FROM messages WHERE message_id IN ('m1','m2')"))
+        self.assertEqual(rows, {"m1": ("deplace", "e1-junk"), "m2": ("refuse", "e2-inbox")})
+
+    def test_apple_mail(self):
+        appels = []
+        garde = A._jxa
+        self.addCleanup(setattr, A, "_jxa", garde)
+        A._jxa = lambda script, p, delai=600: (appels.append((script, p)) or
+                                               {"faits": [a["mid"] for a in p["actions"]][:1]})
+        for mid, sp in (("d1@x", "a_deplacer"), ("r1@x", "a_restaurer")):
+            self.ins(mid, jours=1)
+            self.cx.execute("UPDATE messages SET source_type='applemail', source_ref='1', spam=? "
+                            "WHERE message_id=?", (sp, mid))
+        self.cx.commit()
+        self.assertEqual(A.appliquer_spam(self.cx, {}), {"d1@x"})
+        self.assertIs(appels[0][0], A.JXA_SPAM)
+        self.assertEqual(sorted(a["faire"] for a in appels[0][1]["actions"]), ["deplacer", "restaurer"])
+        self.assertEqual((self.etat("d1@x"), self.etat("r1@x")), ("deplace", "a_restaurer"))
 
 
 SOURCE_MAC = ("From: Paul Client <paul@client.be>\r\nTo: moi@ccl.be\r\n"

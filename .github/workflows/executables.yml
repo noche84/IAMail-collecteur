@@ -73,7 +73,7 @@ jobs:
         run: |
           cd compagnon
           python -I -c "import sys; sys.path.insert(0, '.'); import collecteur_applemail as A
-          for n in ('JXA_LISTER', 'JXA_SOURCES', 'JXA_RETOUR', 'JXA_ENVOYES'):
+          for n in ('JXA_LISTER', 'JXA_SOURCES', 'JXA_RETOUR', 'JXA_ENVOYES', 'JXA_SPAM'):
               open('/tmp/' + n + '.js', 'w').write(getattr(A, n))"
           for f in /tmp/JXA_*.js; do osacompile -l JavaScript -o "${f%.js}.scpt" "$f"; echo "OK $f"; done
 

@@ -243,6 +243,56 @@ function run(argv) {
 }
 """
 
+# Courrier indésirable : déplacer vers la boîte Indésirables du compte du message, ou l'en
+# sortir (« Pas un spam »). Recherche par Message-ID : l'id interne de Mail peut changer
+# quand un message change de boîte (IMAP).
+JXA_SPAM = _PRELUDE + r"""
+var MOTIF_INDESIRABLES = /junk|spam|ind[ée]sirable/i;
+function boitesIndesirables(compte) {
+  var out = [];
+  try { compte.mailboxes().forEach(function (b) { if (MOTIF_INDESIRABLES.test(b.name())) out.push(b); }); } catch (e) {}
+  return out;
+}
+function boiteReception(compte, Mail) {
+  try { var b = compte.mailboxes.byName('INBOX'); b.name(); return b; } catch (e) {}
+  try { var c = compte.mailboxes().filter(function (x) { return /^(inbox|bo[iî]te de r[ée]ception)$/i.test(x.name()); }); if (c.length) return c[0]; } catch (e) {}
+  return Mail.inbox;
+}
+function run(argv) {
+  var p = lireParams(argv[0]);
+  var Mail = ouvrirMail(p);
+  if (!Mail) return JSON.stringify({ferme: true});
+  var faits = [];
+  p.actions.forEach(function (a) {
+    try {
+      var comptes = Mail.accounts();
+      for (var k = 0; k < comptes.length; k++) {
+        var compte = comptes[k];
+        var sources = a.faire === 'deplacer'
+          ? (function () { var r = boiteReception(compte, Mail); return r ? [r] : []; })()
+          : boitesIndesirables(compte);
+        for (var j = 0; j < sources.length; j++) {
+          var trouves = sources[j].messages.whose({messageId: a.mid})();
+          if (!trouves.length) continue;
+          var m = trouves[0];
+          if (a.faire === 'deplacer') {
+            m.junkMailStatus = true;
+            var dest = boitesIndesirables(compte)[0];
+            if (dest) Mail.move(m, {to: dest});
+          } else {
+            m.junkMailStatus = false;
+            Mail.move(m, {to: boiteReception(compte, Mail)});
+          }
+          faits.push(a.mid);
+          return;
+        }
+      }
+    } catch (e) {}
+  });
+  return JSON.stringify({faits: faits});
+}
+"""
+
 # En-têtes des messages envoyés (boîte « Envoyés » unifiée de Mail).
 JXA_ENVOYES = _PRELUDE + r"""
 function run(argv) {
@@ -395,6 +445,27 @@ def relever_envoyes(cfg, cx, C):
     return n
 
 
+def appliquer_spam(cx, p):
+    """Indésirables : déplacés vers la boîte Indésirables du compte (et marqués comme tels
+    pour le filtre de Mail), ou remis en Boîte de réception (« Pas un spam »)."""
+    rows = cx.execute("SELECT message_id, spam FROM messages WHERE source_type=? "
+                      "AND spam IN ('a_deplacer','a_restaurer') "
+                      "AND message_id NOT LIKE 'synth-%'", (SOURCE_TYPE,)).fetchall()
+    if not rows:
+        return set()
+    actions = [{"mid": mid, "faire": "deplacer" if sp == "a_deplacer" else "restaurer"}
+               for mid, sp in rows]
+    res = _jxa(JXA_SPAM, dict(p, actions=actions))
+    faits = set(res.get("faits") or []) if not _ferme(res) else set()
+    for mid, sp in rows:
+        if mid in faits:
+            cx.execute("UPDATE messages SET spam=?, etat=CASE WHEN ?='refuse' THEN NULL ELSE etat END "
+                       "WHERE message_id=?", ("deplace" if sp == "a_deplacer" else "refuse",
+                                              "deplace" if sp == "a_deplacer" else "refuse", mid))
+    cx.commit()
+    return faits
+
+
 def appliquer_retour(cfg, cx, C):
     """Retour-mail Apple Mail : cockpit → Mail (drapeau « Traité » + lu) et Mail → cockpit
     (drapeau posé / retiré). Met aussi à jour lu / non lu. Seuls les messages de la
@@ -403,10 +474,12 @@ def appliquer_retour(cfg, cx, C):
     res = _jxa(JXA_LISTER, p)
     if _ferme(res):
         return None
+    appliquer_spam(cx, p)
     etat = etat_par_ref(res.get("messages") or [], p["drapeau"])
     rows = cx.execute(
         "SELECT message_id, source_ref, etat, tb_sync FROM messages "
-        "WHERE source_type=? AND source_ref IS NOT NULL", (SOURCE_TYPE,)).fetchall()
+        "WHERE source_type=? AND source_ref IS NOT NULL "
+        "AND COALESCE(spam,'') NOT IN ('a_deplacer','deplace')", (SOURCE_TYPE,)).fetchall()
     enrichies = [(mid, ref, et, tb, etat[ref][0] if ref in etat else None)
                  for mid, ref, et, tb in rows]
     d = decisions_retour(enrichies)
