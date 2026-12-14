@@ -479,7 +479,9 @@ def appliquer_retour(cfg, cx, C):
     rows = cx.execute(
         "SELECT message_id, source_ref, etat, tb_sync FROM messages "
         "WHERE source_type=? AND source_ref IS NOT NULL "
-        "AND COALESCE(spam,'') NOT IN ('a_deplacer','deplace')", (SOURCE_TYPE,)).fetchall()
+        "AND COALESCE(spam,'') NOT IN ('a_deplacer','deplace') "
+        "AND (? IS NULL OR COALESCE(boite, ?) = ?)",
+        (SOURCE_TYPE, cfg.get("_boite"), cfg.get("_boite"), cfg.get("_boite"))).fetchall()
     enrichies = [(mid, ref, et, tb, etat[ref][0] if ref in etat else None)
                  for mid, ref, et, tb in rows]
     d = decisions_retour(enrichies)

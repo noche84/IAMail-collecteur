@@ -228,6 +228,28 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
 
+## Nouveautés 1.31 — boîtes IMAP directes, plusieurs boîtes par poste
+
+- **IMAP direct** (Infomaniak, OVH, Combell, Gmail avec mot de passe d'application…) :
+  IAMail se connecte lui-même au serveur, sans logiciel de mail. ⚙ Réglages → **+ Ajouter
+  une boîte (IMAP)** : adresse, hébergeur, mot de passe (rangé dans le **trousseau** du
+  système : Windows, Trousseau macOS, Secret Service sous Linux ; jamais dans la config),
+  « Tester la connexion ». Microsoft 365 refuse IMAP par mot de passe : agent Outlook.
+- **Plusieurs boîtes par poste**, mélangeables : p. ex. Outlook (embuild.be) + 7 boîtes
+  Infomaniak. Chaque boîte a **sa description** (ce qu'elle reçoit, ton rôle), jointe à
+  l'IA pour ses mails, ses adresses (« à moi »), son « Traité », ses indésirables. Un
+  seul cockpit, un seul topo, filtre **par boîte** et badge 📥 sur chaque carte.
+- **Sur le serveur** : « Traité » = lu + mot-clé `TraiteIAMail` (étiquette dans
+  Thunderbird / Evolution) ; indésirables déplacés dans le dossier Indésirables (`MOVE`,
+  jamais de suppression) ; « Pas un spam » les remet en boîte de réception. Case
+  « lecture seule » par boîte.
+- **Boîte partagée** (cochée par boîte) : ton nom est posé avec « Traité »
+  (`TraitePar_<Nom>`) ; un mail traité par un collègue sort aussi de ton cockpit.
+- **Relève incrémentale** (seuls les nouveaux UID sont lus) et **veille** : toutes les
+  60 s, un `STATUS` léger par boîte déclenche le cycle dès qu'un mail arrive.
+- `iamail trousseau` : indique le trousseau utilisé.
+- Limite : un même mail reçu dans deux boîtes n'est archivé qu'une fois (dans la première).
+
 ## Nouveautés 1.30 — courrier indésirable rangé dans le client
 
 - Un mail que l'IA juge **spam ou hameçonnage** (jamais les règles seules, jamais le mode

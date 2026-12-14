@@ -492,7 +492,11 @@ def appliquer_retour(cfg, cx, C):
         "SELECT message_id, source_ref, etat, tb_sync FROM messages "
         "WHERE source_type='outlook' AND source_ref IS NOT NULL "
         "AND COALESCE(spam,'') NOT IN ('a_deplacer','deplace') "
-        "AND (date_mail >= ? OR COALESCE(etat,'') != COALESCE(tb_sync,''))", (depuis,)).fetchall()
+        # Plusieurs boîtes Outlook sur le poste : chacune ne juge que ses propres mails
+        # (sinon un mail de l'autre boîte, hors de ses dossiers, passerait pour « rangé »).
+        "AND (? IS NULL OR COALESCE(boite, ?) = ?) "
+        "AND (date_mail >= ? OR COALESCE(etat,'') != COALESCE(tb_sync,''))",
+        (cfg.get("_boite"), cfg.get("_boite"), cfg.get("_boite"), depuis)).fetchall()
     try:
         suivis = {_id_dossier(f) for f in _dossiers_a_relever(ns, cfg)}
         corbeille = _id_dossier(ns.GetDefaultFolder(OL_FOLDER_DELETED))

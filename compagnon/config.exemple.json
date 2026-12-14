@@ -5,6 +5,7 @@
   "deplacer": true,
   "collecteur": "thunderbird",
   "_collecteur_note": "source des mails : 'thunderbird' (lit le mbox, défaut) 'outlook' (pilote Outlook classique en COM, Windows) ou 'applemail' (pilote Mail sur Mac). En mode outlook / applemail, le compagnon fait aussi le retour-mail directement (Outlook : étiquette « Traité IAMail » ; Mail : drapeau de couleur ; + lu).",
+  "_sources_note": "1.31 — plusieurs boîtes sur un même poste : « sources »: [ {\"id\":\"principale\",\"type\":\"outlook\"}, {\"id\":\"liege@opcwallonie.be\",\"type\":\"imap\",\"nom\":\"OPC Liège\",\"adresses\":[\"liege@opcwallonie.be\"],\"description\":\"ce que reçoit la boîte, ton rôle\",\"partagee\":true,\"imap\":{\"fournisseur\":\"infomaniak\"}} ]. Sans « sources », une seule boîte : celle de « collecteur ». Les boîtes IMAP s'ajoutent dans le cockpit (⚙ Réglages → Boîtes) ; le mot de passe va dans le trousseau du système, jamais ici.",
   "outlook_dossiers": [],
   "_outlook_dossiers_note": "dossiers Outlook à relever, ex. [\"Compte/Boîte de réception\"] ; vide = Boîte de réception par défaut.",
   "applemail_boites": [],

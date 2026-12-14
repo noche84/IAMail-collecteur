@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.30.0"
+VERSION = "1.31.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -949,6 +949,79 @@ def _collecteur(cfg):
     return {"mail": "applemail", "applemail": "applemail", "mailmac": "applemail"}.get(c, c)
 
 
+# ----------------------------------------------------------------------------
+# Sources (boîtes) — 1.31 : plusieurs boîtes par poste, chacune traitée à part
+# ----------------------------------------------------------------------------
+TYPES_SOURCE = ("thunderbird", "outlook", "applemail", "imap")
+
+
+def sources_config(cfg):
+    """Boîtes relevées par ce poste. Config « sources » (liste) ; sans elle, une seule
+    source déduite de « collecteur » (configs d'avant 1.31, inchangées). Chaque source :
+    {id, type, nom, adresses, description, partagee, ecriture, dossiers, imap}."""
+    brutes = cfg.get("sources")
+    if not isinstance(brutes, list) or not brutes:
+        return [{"id": "principale", "type": _collecteur(cfg), "nom": "", "adresses": [],
+                 "description": "", "partagee": False, "ecriture": True, "dossiers": []}]
+    out, vus = [], set()
+    for i, b in enumerate(brutes):
+        if not isinstance(b, dict):
+            continue
+        t = _collecteur({"collecteur": b.get("type")})
+        if t not in TYPES_SOURCE:
+            continue
+        ident = re.sub(r"[^a-z0-9@._-]", "", str(b.get("id") or "").lower()) or f"boite{i + 1}"
+        if ident in vus:
+            continue
+        vus.add(ident)
+        out.append({**b, "id": ident, "type": t, "nom": str(b.get("nom") or ""),
+                    "adresses": [str(a).strip().lower() for a in (b.get("adresses") or []) if "@" in str(a)],
+                    "description": str(b.get("description") or ""),
+                    "partagee": bool(b.get("partagee")), "ecriture": b.get("ecriture", True) is not False,
+                    "dossiers": [str(d) for d in (b.get("dossiers") or [])]})
+    return out
+
+
+def source_par_id(cfg, ident):
+    return next((s for s in sources_config(cfg) if s["id"] == ident), None)
+
+
+def mes_adresses(cfg):
+    """« À moi » = mes adresses + celles de chaque boîte relevée (la boîte générale de
+    Liège que je traite, c'est à moi de la traiter)."""
+    out = [a.lower() for a in (cfg.get("mes_adresses") or [])]
+    for s_ in sources_config(cfg):
+        out += [a for a in s_["adresses"] if a not in out]
+    return out
+
+
+def cfg_pour_source(cfg, source):
+    """Config vue par un collecteur existant (Outlook, Mail, Thunderbird) pour UNE source."""
+    c = dict(cfg, collecteur=source["type"])
+    if source.get("dossiers"):
+        c[{"outlook": "outlook_dossiers", "applemail": "applemail_boites",
+           "thunderbird": "mbox_sources"}.get(source["type"], "_ignore")] = source["dossiers"]
+    return c
+
+
+def enregistrer_sources(cfg, sources):
+    """Écrit la liste des boîtes dans la config (écriture atomique). Jamais de mot de passe."""
+    chemin = Path(cfg.get("_chemin_config") or "config.json")
+    brut = json.loads(chemin.read_text(encoding="utf-8-sig")) if chemin.exists() else {}
+    propres = []
+    for s_ in sources:
+        x = {k: v for k, v in s_.items() if k in ("id", "type", "nom", "adresses", "description",
+                                                  "partagee", "ecriture", "dossiers", "imap")}
+        if isinstance(x.get("imap"), dict):
+            x["imap"] = {k: v for k, v in x["imap"].items() if k != "mot_de_passe"}
+        propres.append(x)
+    brut["sources"] = propres
+    tmp = chemin.with_suffix(chemin.suffix + ".tmp")
+    tmp.write_text(json.dumps(brut, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, chemin)
+    cfg["sources"] = propres
+
+
 def completer_adresses_outlook(cfg, outlook):
     """Poste Outlook : si « mes_adresses » est vide, on les prend dans les comptes Outlook
     et on les écrit dans la config — le collègue n'a rien à saisir pour que « à moi /
@@ -972,52 +1045,83 @@ def cmd_import(args):
     cx = connexion(cfg["base_sqlite"])
     _assurer_colonnes(cx)
     try:
-        if _collecteur(cfg) == "outlook":
-            import collecteur_outlook as outlook
-            if not outlook.disponible():
-                raise SystemExit("Collecteur Outlook : pywin32 introuvable "
-                                 "(installe-le, ou lance sur un poste Windows avec Outlook).")
-            completer_adresses_outlook(cfg, outlook)
-            faits, doublons = outlook.relever(cfg, cx, sys.modules[__name__],
-                                              limite=args.limite)
-            print(f"[{NOM}] Outlook : {faits} nouveau(x), {doublons} déjà connu(s).")
-            try:
-                n = outlook.relever_envoyes(cfg, cx, sys.modules[__name__])
-                if n:
-                    print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
-            except Exception as e:
-                print(f"[{NOM}] Envoyés Outlook illisibles : {e}", file=sys.stderr)
+        if args.mbox:                                  # import ponctuel d'un fichier
+            importer_mbox(cfg, cx, args.mbox, limite=args.limite, incremental=False)
             return
-        if _collecteur(cfg) == "applemail":
-            import collecteur_applemail as applemail
-            if not applemail.disponible():
-                raise SystemExit("Collecteur Apple Mail : réservé à macOS (osascript introuvable).")
+        sources = sources_config(cfg)
+        erreurs = []
+        for source in sources:
             try:
-                faits, doublons = applemail.relever(cfg, cx, sys.modules[__name__],
-                                                    limite=args.limite)
-            except applemail.MailErreur as e:
-                raise SystemExit(f"Apple Mail : {e}")
-            print(f"[{NOM}] Apple Mail : {faits} nouveau(x), {doublons} déjà connu(s).")
-            try:
-                n = applemail.relever_envoyes(cfg, cx, sys.modules[__name__])
-                if n:
-                    print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
+                _importer_source(cfg, cx, source, args.limite)
+            except SystemExit as e:
+                erreurs.append(f"{source['nom'] or source['id']} : {e}")
             except Exception as e:
-                print(f"[{NOM}] Envoyés Apple Mail illisibles : {e}", file=sys.stderr)
-            return
-        sources = [args.mbox] if args.mbox else cfg.get("mbox_sources", [])
-        if not sources:
-            raise SystemExit(
-                "Indiquez un mbox : --mbox <chemin>  ou  'mbox_sources' dans la config."
-            )
-        for src in sources:
-            importer_mbox(cfg, cx, src, limite=args.limite, incremental=not args.mbox)
-        if not args.mbox:
-            n = sum(importer_envoyes_mbox(cx, f, incremental=True) for f in envois_depuis_mbox(cfg))
-            if n:
-                print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
+                erreurs.append(f"{source['nom'] or source['id']} : {e}")
+            # Tout ce qui vient d'arriver sans boîte appartient à cette source.
+            cx.execute("UPDATE messages SET boite=? WHERE boite IS NULL", (source["id"],))
+            cx.commit()
+        if erreurs and len(erreurs) == len(sources):
+            raise SystemExit(" ; ".join(erreurs))
+        for e in erreurs:
+            print(f"[{NOM}] (relève) {e}", file=sys.stderr)
     finally:
         cx.close()
+
+
+def _importer_source(cfg, cx, source, limite):
+    t = source["type"]
+    etiquette = source["nom"] or source["id"]
+    if t == "imap":
+        import collecteur_imap as imap
+        faits, doublons = imap.relever(source, cx, sys.modules[__name__], cfg, limite=limite)
+        print(f"[{NOM}] {etiquette} (IMAP) : {faits} nouveau(x), {doublons} déjà connu(s).")
+        try:
+            n = imap.relever_envoyes(source, cx, sys.modules[__name__])
+            if n:
+                print(f"[{NOM}] {etiquette} : {n} envoi(s) indexé(s).")
+        except Exception as e:
+            print(f"[{NOM}] {etiquette} : Envoyés illisibles : {e}", file=sys.stderr)
+        return
+    cfg = cfg_pour_source(cfg, source)
+    if t == "outlook":
+        import collecteur_outlook as outlook
+        if not outlook.disponible():
+            raise SystemExit("Collecteur Outlook : pywin32 introuvable "
+                             "(installe-le, ou lance sur un poste Windows avec Outlook).")
+        completer_adresses_outlook(cfg, outlook)
+        faits, doublons = outlook.relever(cfg, cx, sys.modules[__name__], limite=limite)
+        print(f"[{NOM}] Outlook : {faits} nouveau(x), {doublons} déjà connu(s).")
+        try:
+            n = outlook.relever_envoyes(cfg, cx, sys.modules[__name__])
+            if n:
+                print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
+        except Exception as e:
+            print(f"[{NOM}] Envoyés Outlook illisibles : {e}", file=sys.stderr)
+        return
+    if t == "applemail":
+        import collecteur_applemail as applemail
+        if not applemail.disponible():
+            raise SystemExit("Collecteur Apple Mail : réservé à macOS (osascript introuvable).")
+        try:
+            faits, doublons = applemail.relever(cfg, cx, sys.modules[__name__], limite=limite)
+        except applemail.MailErreur as e:
+            raise SystemExit(f"Apple Mail : {e}")
+        print(f"[{NOM}] Apple Mail : {faits} nouveau(x), {doublons} déjà connu(s).")
+        try:
+            n = applemail.relever_envoyes(cfg, cx, sys.modules[__name__])
+            if n:
+                print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
+        except Exception as e:
+            print(f"[{NOM}] Envoyés Apple Mail illisibles : {e}", file=sys.stderr)
+        return
+    sources = cfg.get("mbox_sources", [])
+    if not sources:
+        raise SystemExit("Indiquez un mbox : --mbox <chemin>  ou  'mbox_sources' dans la config.")
+    for src in sources:
+        importer_mbox(cfg, cx, src, limite=limite, incremental=True)
+    n = sum(importer_envoyes_mbox(cx, f, incremental=True) for f in envois_depuis_mbox(cfg))
+    if n:
+        print(f"[{NOM}] Envoyés : {n} nouveau(x) message(s) indexé(s).")
 
 
 # ----------------------------------------------------------------------------
@@ -1423,6 +1527,8 @@ COLONNES_ANALYSE = {
     # Courrier indésirable (1.30) : NULL, a_deplacer → deplace (dans le dossier Indésirables
     # du client), a_restaurer → refuse (« Pas un spam » : plus jamais déplacé d'office).
     "spam": "TEXT",
+    "boite": "TEXT",        # source (boîte) d'où vient le message : id de « sources » (1.31)
+    "traite_par": "TEXT",   # boîte partagée : collègue qui l'a traité (mot-clé IMAP)
 }
 
 
@@ -1459,7 +1565,7 @@ def cmd_analyser(args):
     cx = connexion(cfg["base_sqlite"])
     _assurer_colonnes(cx)
     charger_moteur(cfg)
-    mes = [a.lower() for a in cfg.get("mes_adresses", [])]
+    mes = mes_adresses(cfg)
     importants = {a.lower() for a in cfg.get("expediteurs_importants", [])}
     if not mes:
         print("⚠ 'mes_adresses' est vide : le « à moi / juste en copie » ne pourra "
@@ -2157,13 +2263,23 @@ def bloc_destinataire(nom="", fonction="", profil="", boite=""):
     return (u + ".") if u else ""
 
 
-def _utilisateur_txt(cfg):
-    """Bloc DESTINATAIRE pour le compagnon : une seule boîte, celle de l'utilisateur ;
-    'utilisateur.boite' (facultatif, config seulement) la décrit."""
+def _utilisateur_txt(cfg, boite=None):
+    """Bloc DESTINATAIRE pour le compagnon : le profil de l'utilisateur, puis la
+    description de la boîte du message (« sources », 1.31) — à défaut
+    'utilisateur.boite' (config seulement)."""
     u = cfg.get("utilisateur") or {}
     if isinstance(u, str):
         u = {"profil": u}
-    return bloc_destinataire(u.get("nom"), u.get("fonction"), u.get("profil"), u.get("boite"))
+    desc = u.get("boite")
+    src = source_par_id(cfg, boite) if boite else None
+    if src and (src.get("description") or src.get("nom")):
+        desc = src.get("description") or ""
+        if src.get("nom"):
+            desc = f"{src['nom']} ({', '.join(src['adresses'])})" + (" — " + desc if desc else "") \
+                if src["adresses"] else src["nom"] + (" — " + desc if desc else "")
+        if src.get("partagee"):
+            desc += " Boîte partagée avec des collègues."
+    return bloc_destinataire(u.get("nom"), u.get("fonction"), u.get("profil"), desc)
 
 
 def _date_longue(iso):
@@ -2380,7 +2496,7 @@ def construire_entree_ia(cfg, row, profil, fils, aujourdhui, attente=None, exemp
     maxi = PARAMS.get("ia_destinataires_max", 10)
     vals = {
         "date_du_jour": _date_du_jour_txt(aujourdhui),
-        "utilisateur": _utilisateur_txt(cfg),
+        "utilisateur": _utilisateur_txt(cfg, row.get("boite")),
         "niveaux": _niveaux_txt(),
         "categories": _categories_txt(),
         "expediteur": row.get("de_adresse") or "",
@@ -2506,7 +2622,7 @@ def _config_ia(cfg):
 COLS_SELECTION_IA = ["message_id", "de_adresse", "sujet", "date_mail", "pour_moi", "bulk",
                      "expediteur_humain", "important", "suspect", "categorie", "urgence",
                      "extrait", "destinataires", "copies", "pieces_jointes", "signaux",
-                     "ia_urgence", "precision"]
+                     "ia_urgence", "precision", "boite"]
 
 
 def selection_ia(cx, retout=False, jours=0, limite=None, ids=None):
@@ -3079,7 +3195,93 @@ ATTENTE_APRES_H = 20       # une demande devient « attend ta réponse » après
 OUBLIES_JOURS = 60         # au-delà d'ATTENTE_JOURS et jusqu'ici : « toujours sans réponse »
 
 
-def cockpit_liste(db, vue="atraiter", non_lus=False, depuis=None, infos=None, jours=None):
+def etat_boites(cfg):
+    """Boîtes du poste pour le cockpit (jamais de mot de passe ; seulement s'il est là)."""
+    out = []
+    try:
+        import collecteur_imap as imap
+    except Exception:
+        imap = None
+    for s_ in sources_config(cfg):
+        x = {k: s_.get(k) for k in ("id", "type", "nom", "adresses", "description",
+                                     "partagee", "ecriture", "dossiers")}
+        if s_["type"] == "imap" and imap:
+            i = {k: v for k, v in (s_.get("imap") or {}).items() if k != "mot_de_passe"}
+            x["imap"] = i
+            prm = imap.parametres(s_)
+            x["mot_de_passe"] = bool(prm["mot_de_passe"])
+            x["erreur"] = imap.ERREURS.get(s_["id"]) or (imap.manque(prm) or None)
+        out.append(x)
+    pre = {}
+    if imap:
+        pre = {k: {kk: v[kk] for kk in ("nom", "serveur", "port", "aide")}
+               for k, v in imap.PREREGLAGES.items()}
+    return {"sources": out, "prereglages": pre, "plusieurs": len(out) > 1,
+            "configure": isinstance(cfg.get("sources"), list) and bool(cfg.get("sources"))}
+
+
+def _source_depuis_formulaire(f, existante=None):
+    """Formulaire du cockpit → source IMAP propre (validée). Lève ValueError."""
+    adresse = str(f.get("adresse") or "").strip().lower()
+    if "@" not in adresse:
+        raise ValueError("adresse e-mail attendue")
+    imap_ = dict((existante or {}).get("imap") or {})
+    for k in ("fournisseur", "serveur", "identifiant"):
+        if f.get(k) is not None:
+            imap_[k] = str(f.get(k) or "").strip()
+    if f.get("port"):
+        imap_["port"] = int(f["port"])
+    imap_["adresse"] = adresse
+    if f.get("dossiers") is not None:
+        imap_["dossiers"] = [d.strip() for d in re.split(r"[\n,;]+", str(f.get("dossiers") or "")) if d.strip()]
+    ident = (existante or {}).get("id") or re.sub(r"[^a-z0-9@._-]", "", adresse)
+    return {"id": ident, "type": "imap", "nom": str(f.get("nom") or adresse).strip()[:80],
+            "adresses": [adresse] + [a for a in (existante or {}).get("adresses", []) if a != adresse],
+            "description": str(f.get("description") or "").strip()[:600],
+            "partagee": bool(f.get("partagee")), "ecriture": f.get("ecriture", True) is not False,
+            "dossiers": [], "imap": imap_}
+
+
+def action_boites(cfg, c):
+    """POST /api/boites — tester | enregistrer | retirer. Renvoie (json, code)."""
+    import collecteur_imap as imap
+    action = c.get("action")
+    sources = [dict(s_) for s_ in sources_config(cfg)]
+    if action == "retirer":
+        reste = [s_ for s_ in sources if s_["id"] != c.get("id")]
+        if len(reste) == len(sources):
+            return {"ok": False, "erreur": "boîte inconnue"}, 404
+        if not reste:
+            return {"ok": False, "erreur": "il faut au moins une boîte"}, 400
+        enregistrer_sources(cfg, reste)          # les mails déjà archivés restent
+        return {"ok": True, **etat_boites(cfg)}, 200
+    try:
+        existante = next((s_ for s_ in sources if s_["id"] == c.get("id")), None)
+        source = _source_depuis_formulaire(c.get("source") or {}, existante)
+    except (ValueError, TypeError) as e:
+        return {"ok": False, "erreur": str(e)}, 400
+    mdp = c.get("mot_de_passe") or None
+    if action == "tester":
+        return imap.tester(source, mdp), 200
+    if action != "enregistrer":
+        return {"ok": False, "erreur": "action inconnue"}, 400
+    if mdp:
+        try:
+            imap.enregistrer_mot_de_passe(imap.parametres(source, mdp), mdp)
+        except imap.ImapErreur as e:
+            return {"ok": False, "erreur": str(e)}, 409
+    if existante:
+        sources = [source if s_["id"] == source["id"] else s_ for s_ in sources]
+    else:
+        if any(s_["id"] == source["id"] for s_ in sources):
+            return {"ok": False, "erreur": "cette boîte est déjà configurée"}, 409
+        sources.append(source)
+    enregistrer_sources(cfg, sources)
+    return {"ok": True, **etat_boites(cfg)}, 200
+
+
+def cockpit_liste(db, vue="atraiter", non_lus=False, depuis=None, infos=None, jours=None,
+                  boite=None):
     """Tout message classé reste accessible (zéro perte) : jugé par l'IA, ou — IA en panne,
     réponse rejetée, pas encore passée — rangé par le tri déterministe. Le courrier de
     masse non important a sa propre vue. La case est recalculée à la date du jour.
@@ -3095,6 +3297,9 @@ def cockpit_liste(db, vue="atraiter", non_lus=False, depuis=None, infos=None, jo
     profils, _, _ = profils_expediteurs(cx)   # mémoire : fréquence par expéditeur
     conds = ["categorie IS NOT NULL"]
     params = []
+    if boite:
+        conds.append("boite = ?")
+        params.append(boite)
     if vue == "reporte":
         conds.append("etat='reporte'")
     elif vue == "masse":
@@ -3123,12 +3328,12 @@ def cockpit_liste(db, vue="atraiter", non_lus=False, depuis=None, infos=None, jo
     cols = ["id", "de", "sujet", "date", "resume", "tache", "echeance", "ia_urgence",
             "question", "non_lu", "ia_source", "urgence", "pour_moi", "important",
             "ia_action", "justification", "ia_extensions", "raison", "corrige_at",
-            "precision", "expediteur_humain", "bulk", "spam"]
+            "precision", "expediteur_humain", "bulk", "spam", "boite"]
     rows = cx.execute(
         f"""SELECT message_id, de_adresse, sujet, date_mail, ia_resume, ia_tache,
             ia_echeance, ia_urgence, ia_question, non_lu, ia_source, urgence, pour_moi,
             important, ia_action, ia_justification, ia_extensions, raison, corrige_at,
-            precision, expediteur_humain, bulk, spam
+            precision, expediteur_humain, bulk, spam, boite
             FROM messages WHERE {' AND '.join(conds)} ORDER BY date_mail DESC
             {'LIMIT 500' if vue == 'masse' else ''}""",
         params).fetchall()
@@ -3456,7 +3661,7 @@ def alertes_sources(cfg, maintenant=None):
 def alertes_reglages(cfg):
     """Ce qui, dans les réglages, dégrade la pertinence — affiché en bandeau au cockpit."""
     out = []
-    if not (cfg.get("mes_adresses") or []):
+    if not mes_adresses(cfg):
         out.append("Tes adresses ne sont pas renseignées : impossible de distinguer "
                    "« à moi » de « en copie », tout est plafonné à « normale ».")
     if not _utilisateur_txt(cfg):
@@ -3469,6 +3674,12 @@ def alertes_reglages(cfg):
         out.append("IA en mode bouchon (« mock ») : aucun vrai jugement, résumés = objets des mails.")
     elif not cfg_ia.get("cle"):
         out.append("Clé IA absente (MISTRAL_API_KEY) : le tri repose sur les seules règles.")
+    im = sys.modules.get("collecteur_imap")
+    if im is not None:
+        noms = {s_["id"]: s_["nom"] or s_["id"] for s_ in sources_config(cfg)}
+        for ident, err in list(im.ERREURS.items()):
+            if ident in noms:
+                out.append(f"Boîte {noms[ident]} : {err}")
     am = sys.modules.get("collecteur_applemail")
     if _collecteur(cfg) == "applemail" and am is not None and am.DERNIERE_ERREUR:
         out.append("Apple Mail : " + am.DERNIERE_ERREUR)
@@ -3479,7 +3690,7 @@ def alertes_reglages(cfg):
 def alertes_bloquantes(cfg):
     """Ce qui empêche un tri utile : le cockpit ouvre directement les réglages."""
     out = []
-    if not (cfg.get("mes_adresses") or []):
+    if not mes_adresses(cfg):
         out.append("tes adresses (sans elles, impossible de savoir ce qui t'est adressé)")
     if _config_ia(cfg).get("fournisseur", "mock") != "mock" and not _utilisateur_txt(cfg):
         out.append("ta fonction (sans elle, l'IA ne sait pas pour qui elle trie)")
@@ -3622,10 +3833,14 @@ def faire_cockpit_handler(cfg):
                 non_lus = q.get("nonlus", ["0"])[0] == "1"
                 depuis = (q.get("depuis", [""])[0] or "").strip() or None
                 infos = {}
+                boite = (q.get("boite", [""])[0] or "").strip() or None
                 cases = cockpit_liste(db, vue, non_lus, depuis, infos,
-                                      jours=int(cfg.get("cockpit_jours") or COCKPIT_JOURS))
+                                      jours=int(cfg.get("cockpit_jours") or COCKPIT_JOURS),
+                                      boite=boite)
                 self._json({"cases": cases, **infos,
                             "jours": int(cfg.get("cockpit_jours") or COCKPIT_JOURS)})
+            elif u.path == "/api/boites":
+                self._json(etat_boites(cfg))
             elif u.path == "/api/demandes":
                 q = parse_qs(u.query)
                 try:
@@ -3811,6 +4026,8 @@ def faire_cockpit_handler(cfg):
                 cx.commit()
                 cx.close()
                 self._json({"ok": True})
+            elif self.path == "/api/boites":
+                self._json(*action_boites(cfg, c))
             elif self.path == "/api/spam":
                 cx = _ouvrir_db(db)
                 marquer_spam(cx, mid, bool(c.get("oui")))
@@ -4001,7 +4218,8 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
   <span id="compte" class="badge"></span>
   <label class="ctl" id="l-nonlus"><input type="checkbox" id="nonlus"> non-lus seulement</label>
   <label class="ctl spacer">Retour d'absence depuis <input type="date" id="depuis"></label>
-  <button id="reglages" title="Ta fonction, tes adresses">⚙ Réglages</button>
+  <select id="f-boite" class="ctl" style="display:none" title="Boîte affichée"><option value="">Toutes les boîtes</option></select>
+  <button id="reglages" title="Ta fonction, tes adresses, tes boîtes">⚙ Réglages</button>
 </header>
 <div id="relie">🔗 Ce poste est <b>relié à GesEnt</b> : c'est là que l'on traite, délègue et corrige (GesEnt fait foi). Ce cockpit reste consultable, en lecture seule. <a id="relielien" target="_blank" rel="noopener">Ouvrir GesEnt</a></div>
 <div id="alerte"><div id="alertetexte"></div></div>
@@ -4017,11 +4235,34 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
   <div class="aide">Écris comme tu l'expliquerais à un nouvel assistant. Ce texte est joint à chaque mail envoyé à l'IA.</div>
   <label for="r-adresses">Tes adresses (une par ligne, alias compris)</label>
   <textarea id="r-adresses" style="min-height:60px"></textarea>
+  <label>Boîtes relevées sur ce poste</label>
+  <div id="r-boites" class="aide"></div>
+  <div class="btns" style="margin-top:4px"><button id="r-ajout-boite" title="Infomaniak, OVH, Combell, Gmail… (pas Microsoft 365 : agent Outlook)">+ Ajouter une boîte (IMAP)</button></div>
   <div class="btns"><button class="ok" id="r-ok">Enregistrer</button>
     <button id="r-rejuger" title="Appels IA payants, bornés à 300 messages ; le nombre exact est annoncé avant">Enregistrer et rejuger les 14 derniers jours…</button>
     <button id="r-annuler">Fermer</button></div>
   <div class="aide" id="r-change" style="display:none">Ton profil a changé : les messages déjà jugés l'ont été avec l'ancien. « Enregistrer et rejuger » les met à jour.</div>
   <div class="aide" id="r-etat"></div>
+</dialog>
+<dialog id="dlgboite">
+  <h1>Boîte IMAP</h1>
+  <div class="intro">IAMail se connecte lui-même au serveur : aucun logiciel de mail n'est nécessaire. Le mot de passe va dans le <b>trousseau</b> de l'ordinateur, jamais dans la configuration.</div>
+  <label for="i-adresse">Adresse</label><input type="email" id="i-adresse" placeholder="liege@opcwallonie.be">
+  <label for="i-nom">Nom affiché</label><input type="text" id="i-nom" maxlength="80" placeholder="OPC Liège">
+  <label for="i-fournisseur">Hébergeur</label><select id="i-fournisseur"></select>
+  <div class="aide" id="i-aide"></div>
+  <div id="i-avance"><label for="i-serveur">Serveur IMAP</label><input type="text" id="i-serveur">
+  <label for="i-port">Port</label><input type="number" id="i-port" value="993"></div>
+  <label for="i-identifiant">Identifiant (vide = l'adresse)</label><input type="text" id="i-identifiant">
+  <label for="i-mdp">Mot de passe <span id="i-mdp-etat" class="badge"></span></label><input type="password" id="i-mdp" autocomplete="new-password" placeholder="laisser vide pour garder celui enregistré">
+  <label for="i-description">Ce que reçoit cette boîte, et ton rôle</label>
+  <textarea id="i-description" maxlength="600" placeholder="Boîte générale du bureau de Liège : certificats médicaux, questions des employeurs… Je traite les demandes d'employeurs ; le reste est pour info."></textarea>
+  <label><input type="checkbox" id="i-partagee"> Boîte partagée avec des collègues : « Traité » et indésirables visibles par tous, avec ton nom</label>
+  <label><input type="checkbox" id="i-ecriture" checked> Écrire sur le serveur (« Traité », lu, indésirables) — décoché : lecture seule</label>
+  <label for="i-dossiers">Dossiers relevés (vide = boîte de réception ; * = tous)</label><input type="text" id="i-dossiers">
+  <div class="btns"><button id="i-tester">Tester la connexion</button><button class="ok" id="i-ok">Enregistrer</button>
+    <button id="i-retirer" style="display:none" title="Arrête de relever cette boîte ; les mails déjà archivés restent">Retirer</button><button id="i-annuler">Fermer</button></div>
+  <div class="aide" id="i-etat"></div>
 </dialog>
 <dialog id="dlgrep">
   <h1>Brouillon de réponse</h1>
@@ -4053,7 +4294,9 @@ document.getElementById('audio').onclick=async()=>{
   }catch(e){alert('Erreur: '+e);} finally{b.textContent='🔊 Topo audio';b.disabled=false;}
 };
 const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-let state={vue:'atraiter',nonlus:false,depuis:''},total=0;
+let state={vue:'atraiter',nonlus:false,depuis:'',boite:''},total=0;
+let boites={sources:[],prereglages:{},plusieurs:false};
+const boiteBadge=it=>boites.plusieurs&&it.boite?`<span class="badge" title="Boîte">📥 ${esc((boites.sources.find(b=>b.id===it.boite)||{}).nom||it.boite)}</span>`:'';
 // On regroupe par CONVERSATION (fil = objet nettoyé des Re:/Tr:), pas par texte de tâche.
 const cle=it=>(it.fil||it.tache||it.resume||it.sujet||'').trim().toLowerCase();
 const freqBadge=it=> it.actif
@@ -4107,7 +4350,7 @@ function carte(it){
   const why=it.justification?`<div class="why">${esc(it.justification)}</div>`:'';
   d.innerHTML=`<div class="tache">${esc(titre)}${ech}${evBadge(it)}${nl}</div>${res}
    ${it.sujet&&it.sujet!==titre?`<div class="sujet">${esc(it.sujet)}</div>`:''}
-   <div class="meta">${esc(it.de)} · ${esc(it.date_txt)} ${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${attBadge}${repBadge}${srcBadge(it)}</div>${why}${q}${btns(it)}`;
+   <div class="meta">${esc(it.de)} · ${esc(it.date_txt)} ${boiteBadge(it)}${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${attBadge}${repBadge}${srcBadge(it)}</div>${why}${q}${btns(it)}`;
   brancher(d,it);return d;
 }
 function groupe(items){
@@ -4128,7 +4371,7 @@ function groupe(items){
     const r=document.createElement('div');r.className='item row';r.style.border='0';r.style.margin='0';r.style.borderRadius='0';
     r.classList.remove('haute','normale');
     const nl=it.non_lu===1?'<span class="badge">non lu</span>':'';
-    r.innerHTML=`<div class="who">${esc(it.de)} — ${esc(it.tache||it.resume||it.sujet)}${evBadge(it)}${nl} ${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${srcBadge(it)}</div>${btns(it)}`;
+    r.innerHTML=`<div class="who">${esc(it.de)} — ${esc(it.tache||it.resume||it.sujet)}${evBadge(it)}${nl} ${boiteBadge(it)}${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${srcBadge(it)}</div>${btns(it)}`;
     brancher(r,it);g.appendChild(r);
   }
   return g;
@@ -4163,7 +4406,7 @@ async function action(it,a,el,bouton){
 function maj(){document.getElementById('compte').textContent=total+(state.vue==='reporte'?' reporté(s)':(state.vue==='masse'?' en masse (500 max)':' à traiter'));
   if(total<=0)document.getElementById('main').innerHTML='<div id="vide">🎉 Rien ici.</div>';}
 async function charger(){
-  const p=new URLSearchParams({vue:state.vue,nonlus:state.nonlus?1:0,depuis:state.depuis});
+  const p=new URLSearchParams({vue:state.vue,nonlus:state.nonlus?1:0,depuis:state.depuis,boite:state.boite});
   const r=await api('/api/liste?'+p.toString());
   const m=document.getElementById('main');m.innerHTML='';total=0;
   for(const cas of r.cases){if(!cas.items.length)continue;
@@ -4232,7 +4475,7 @@ const profilChange=()=>{const v=valeurs().utilisateur;return ['nom','fonction','
 function majChange(){$('r-change').style.display=(profilChange()&&$('r-fonction').value.trim())?'':'none';
   $('r-rejuger').classList.toggle('ok',profilChange());$('r-ok').classList.toggle('ok',!profilChange());}
 ['r-nom','r-fonction','r-profil'].forEach(id=>$(id).addEventListener('input',majChange));
-async function ouvrirReglages(bloquants){const r=await api('/api/reglages');const u=r.utilisateur||{};
+async function ouvrirReglages(bloquants){chargerBoites();const r=await api('/api/reglages');const u=r.utilisateur||{};
   charge={nom:u.nom||'',fonction:u.fonction||'',profil:u.profil||''};
   $('r-nom').value=charge.nom;$('r-fonction').value=charge.fonction;$('r-profil').value=charge.profil;
   $('r-adresses').value=(r.mes_adresses||[]).join('\\n');
@@ -4267,6 +4510,47 @@ function suivreRejuge(){if(suivi)return;
     charger();setTimeout(()=>{bloc.style.display='none';},8000);};
   tour();suivi=setInterval(tour,2000);}
 $('reglages').onclick=()=>ouvrirReglages();
+// --- Boîtes (1.31) : plusieurs boîtes par poste, IMAP direct ---
+async function chargerBoites(){try{boites=await api('/api/boites');}catch(e){return;}
+  const f=$('f-boite');f.style.display=boites.plusieurs?'':'none';
+  f.innerHTML='<option value="">Toutes les boîtes</option>'+boites.sources.map(b=>`<option value="${esc(b.id)}">${esc(b.nom||b.id)}</option>`).join('');
+  f.value=state.boite;
+  const typ={imap:'IMAP',outlook:'Outlook',thunderbird:'Thunderbird',applemail:'Mail'};
+  $('r-boites').innerHTML=boites.sources.map(b=>`<div>• <b>${esc(b.nom||b.id)}</b> <span class="badge">${typ[b.type]||b.type}</span>${b.partagee?' <span class="badge">partagée</span>':''}${b.ecriture===false?' <span class="badge">lecture seule</span>':''}${b.erreur?' <span style="color:#b42318">⚠ '+esc(b.erreur)+'</span>':''} ${b.type==='imap'?'<a href="#" data-b="'+esc(b.id)+'">modifier</a>':''}</div>`).join('');
+  $('r-boites').querySelectorAll('a[data-b]').forEach(a=>a.onclick=e=>{e.preventDefault();ouvrirBoite(boites.sources.find(b=>b.id===a.dataset.b));});}
+$('f-boite').onchange=e=>{state.boite=e.target.value;charger();};
+let boiteEnCours=null;
+function majHebergeur(){const p=boites.prereglages[$('i-fournisseur').value]||{};$('i-aide').textContent=p.aide||'';
+  const autre=$('i-fournisseur').value==='autre';$('i-avance').style.display=autre?'':'none';
+  if(!autre){$('i-serveur').value=p.serveur||'';$('i-port').value=p.port||993;}}
+function ouvrirBoite(b){boiteEnCours=b||null;const i=(b&&b.imap)||{};
+  $('i-fournisseur').innerHTML=Object.entries(boites.prereglages).map(([k,v])=>`<option value="${k}">${esc(v.nom)}</option>`).join('');
+  $('i-adresse').value=(b&&b.adresses&&b.adresses[0])||'';$('i-nom').value=(b&&b.nom)||'';
+  $('i-fournisseur').value=i.fournisseur||'infomaniak';$('i-serveur').value=i.serveur||'';$('i-port').value=i.port||993;
+  $('i-identifiant').value=i.identifiant||'';$('i-mdp').value='';$('i-description').value=(b&&b.description)||'';
+  $('i-partagee').checked=!!(b&&b.partagee);$('i-ecriture').checked=!(b&&b.ecriture===false);
+  $('i-dossiers').value=(i.dossiers||[]).join(', ');
+  $('i-mdp-etat').textContent=b?(b.mot_de_passe?'enregistré':'absent'):'';
+  $('i-retirer').style.display=b?'':'none';$('i-etat').textContent='';
+  majHebergeur();if(i.serveur&&!boites.prereglages[i.fournisseur||''])$('i-fournisseur').value='autre';
+  $('dlgboite').showModal();}
+function formBoite(){return {adresse:$('i-adresse').value.trim(),nom:$('i-nom').value.trim(),fournisseur:$('i-fournisseur').value,
+  serveur:$('i-serveur').value.trim(),port:+$('i-port').value||993,identifiant:$('i-identifiant').value.trim(),
+  description:$('i-description').value.trim(),partagee:$('i-partagee').checked,ecriture:$('i-ecriture').checked,dossiers:$('i-dossiers').value};}
+$('i-fournisseur').onchange=majHebergeur;
+$('r-ajout-boite').onclick=()=>ouvrirBoite(null);
+$('i-annuler').onclick=()=>$('dlgboite').close();
+$('i-tester').onclick=async()=>{$('i-etat').textContent='Connexion…';
+  const r=await api('/api/boites',{action:'tester',id:boiteEnCours&&boiteEnCours.id,source:formBoite(),mot_de_passe:$('i-mdp').value||undefined});
+  $('i-etat').textContent=r.ok?('✅ Connexion réussie : '+(r.n_inbox!=null?r.n_inbox+' message(s) sur '+r.jours+' jours':'boîte lisible')+(r.envoyes?' · Envoyés : '+r.envoyes:'')+(r.indesirables?' · Indésirables : '+r.indesirables:' · pas de dossier Indésirables')+(r.mots_cles===false?' · ⚠ le serveur refuse les étiquettes : « Traité » = lu seulement':'')):('❌ '+(r.erreur||'échec'));};
+$('i-ok').onclick=async()=>{$('i-etat').textContent='Enregistrement…';
+  const r=await api('/api/boites',{action:'enregistrer',id:boiteEnCours&&boiteEnCours.id,source:formBoite(),mot_de_passe:$('i-mdp').value||undefined});
+  if(!r.ok){$('i-etat').textContent='❌ '+(r.erreur||'échec');return;}
+  $('dlgboite').close();await chargerBoites();};
+$('i-retirer').onclick=async()=>{if(!boiteEnCours||!confirm('Ne plus relever cette boîte ? Les mails déjà archivés restent, rien n’est supprimé sur le serveur.'))return;
+  const r=await api('/api/boites',{action:'retirer',id:boiteEnCours.id});
+  if(!r.ok){$('i-etat').textContent='❌ '+(r.erreur||'échec');return;}
+  $('dlgboite').close();await chargerBoites();};
 $('r-annuler').onclick=()=>$('dlg').close();
 $('r-ok').onclick=async()=>{const change=profilChange()&&$('r-fonction').value.trim();
   await sauver();
@@ -4275,6 +4559,7 @@ $('r-ok').onclick=async()=>{const change=profilChange()&&$('r-fonction').value.t
   $('dlg').close();charger();};
 $('r-rejuger').onclick=async()=>{const b=$('r-rejuger');b.disabled=true;
   try{await sauver();await lancerRejuge();}finally{b.disabled=false;}};
+chargerBoites().then(()=>{if(boites.plusieurs)charger();});
 api('/api/reglages').then(r=>{alertes(r.alertes,r.a_rejuger);
   if(r.rejuge&&r.rejuge.en_cours)suivreRejuge();
   else if(r.bloquants&&r.bloquants.length)ouvrirReglages(r.bloquants);   // bloquant : on y va directement
@@ -4969,29 +5254,44 @@ def pipeline_once(cfg_path, utiliser_ia=True, ia_max=20):
                 cx.close()
     except Exception as e:
         print(f"[{NOM}] indésirables : {e}")
-    # Retour-mail Outlook / Apple Mail : l'agent applique « Traité » (étiquette ou
-    # drapeau + lu) et relit les changements faits dans le client — en direct, même
-    # processus, pas d'extension.
+    # Retour-mail, boîte par boîte : Outlook / Apple Mail (agent local, en direct) et
+    # IMAP (sur le serveur). Thunderbird passe par son extension (/api/sync/pour-client).
     try:
         cfg = charger_config(cfg_path)
-        if _collecteur(cfg) == "outlook":
-            import collecteur_outlook as outlook
-            if outlook.disponible():
-                cx = connexion(cfg["base_sqlite"])
-                try:
-                    outlook.appliquer_retour(cfg, cx, sys.modules[__name__])
-                finally:
-                    cx.close()
-        elif _collecteur(cfg) == "applemail":
-            import collecteur_applemail as applemail
-            if applemail.disponible():
-                cx = connexion(cfg["base_sqlite"])
-                try:
-                    applemail.appliquer_retour(cfg, cx, sys.modules[__name__])
-                finally:
-                    cx.close()
+        for source in sources_config(cfg):
+            try:
+                _retour_source(cfg, source)
+            except Exception as e:
+                print(f"[{NOM}] retour-mail ({source['nom'] or source['id']}) : {e}")
     except Exception as e:
         print(f"[{NOM}] retour-mail: {e}")
+
+
+def _retour_source(cfg, source):
+    t = source["type"]
+    if t == "thunderbird":
+        return
+    cx = connexion(cfg["base_sqlite"])
+    try:
+        if t == "imap":
+            import collecteur_imap as imap
+            imap.appliquer_retour(source, cx, sys.modules[__name__], cfg)
+            return
+        c = dict(cfg_pour_source(cfg, source), _boite=source["id"],
+                 _plusieurs=len(sources_config(cfg)) > 1)
+        if t == "outlook":
+            import collecteur_outlook as outlook
+            if outlook.disponible():
+                outlook.appliquer_retour(c, cx, sys.modules[__name__])
+        elif t == "applemail":
+            import collecteur_applemail as applemail
+            if applemail.disponible():
+                applemail.appliquer_retour(c, cx, sys.modules[__name__])
+    finally:
+        cx.close()
+
+
+VEILLE_IMAP_S = 60     # veille des boîtes IMAP (STATUS) entre deux cycles complets
 
 
 def cmd_service(args):
@@ -5007,14 +5307,38 @@ def cmd_service(args):
     ia_max = cfg.get("ia_max_par_cycle", 20)
 
     arret = threading.Event()
+    reveil = threading.Event()             # une boîte IMAP a reçu du courrier : cycle tout de suite
 
     def boucle():
         while not arret.is_set():
+            reveil.clear()
             print(f"[{NOM}] — cycle de relève/jugement —")
             pipeline_once(args.config, utiliser_ia, ia_max)
-            arret.wait(intervalle)
+            reveil.wait(intervalle)
+
+    def veille_imap():
+        """Toutes les VEILLE_IMAP_S secondes, STATUS (UIDNEXT) de chaque boîte IMAP : un
+        mail arrivé sur le serveur déclenche le cycle sans attendre (rien n'est lu ici)."""
+        vus = {}
+        while not arret.wait(VEILLE_IMAP_S):
+            try:
+                c = charger_config(args.config)
+                imaps = [s_ for s_ in sources_config(c) if s_["type"] == "imap"]
+                if not imaps:
+                    continue
+                import collecteur_imap as imap
+                for s_ in imaps:
+                    n = imap.uidnext(s_)
+                    if n is not None and vus.get(s_["id"]) not in (None, n):
+                        print(f"[{NOM}] {s_['nom'] or s_['id']} : nouveau courrier sur le serveur")
+                        reveil.set()
+                    if n is not None:
+                        vus[s_["id"]] = n
+            except Exception as e:
+                print(f"[{NOM}] veille IMAP : {e}")
 
     threading.Thread(target=boucle, daemon=True).start()
+    threading.Thread(target=veille_imap, daemon=True).start()
 
     port = args.port
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), faire_cockpit_handler(cfg))
@@ -5066,6 +5390,16 @@ def _sorties_sures():
             flux.reconfigure(errors="replace", line_buffering=True)
         except Exception:
             pass
+
+
+def cmd_trousseau(args):
+    """Diagnostic : le collecteur IMAP et le trousseau sont-ils présents dans cet exécutable ?"""
+    import collecteur_imap as imap
+    k = imap._trousseau()
+    if not k:
+        print("trousseau : indisponible (module keyring absent) — utilise IAMAIL_IMAP_MDP_<BOITE>")
+        return
+    print(f"trousseau : {type(k.get_keyring()).__module__}.{type(k.get_keyring()).__name__}")
 
 
 def cmd_diagnostic(args):
@@ -5177,6 +5511,8 @@ def main(argv=None):
 
     s = sub.add_parser("diagnostic", help="ce que le compagnon lit vraiment (sources, Envoyés, base)")
     s.set_defaults(func=cmd_diagnostic)
+    s = sub.add_parser("trousseau", help="trousseau du système utilisé pour les mots de passe IMAP")
+    s.set_defaults(func=cmd_trousseau)
     s = sub.add_parser("topo-audio", help="génère le topo du matin en audio (voix locale)")
     s.add_argument("--par-case", type=int, default=5, dest="par_case")
     s.add_argument("--sortie", default=None, help="chemin du fichier audio")
