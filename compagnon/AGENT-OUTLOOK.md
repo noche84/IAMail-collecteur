@@ -84,6 +84,12 @@ Points à vérifier en premier sur un poste : `Parent.StoreID/EntryID` d'un mail
 Exchange en mode mis en cache), et l'avertissement de sécurité d'Outlook sur l'accès au corps
 (`HTMLBody`) si l'antivirus n'est pas reconnu.
 
+## Ajouté en 1.30 (à valider sur un poste réel)
+
+- **Courrier indésirable** : spam/hameçonnage jugé par l'IA → `Move` vers « Courrier
+  indésirable » (`olFolderJunk`) ; « Pas un spam » → Boîte de réception. `Move` rend un nouvel
+  EntryID, gardé en `source_ref`. Un mail rangé ainsi n'est pas compté comme « traité ».
+
 Reste à faire : le **client GesEnt** (protocole v1 : appairage, lots `.msg` + `champs`,
 synchro « Traité » par collecteur), comme l'extension Thunderbird 2.x.
 

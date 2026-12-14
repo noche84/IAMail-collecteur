@@ -168,6 +168,44 @@ async function ouvrirReponse(mid, corps) {
   return true;
 }
 
+// --- Courrier indésirable (cockpit local) : rangé dans le dossier Indésirables du compte et
+// marqué comme tel (le filtre de Thunderbird apprend) ; « Pas un spam » le remet en Boîte de
+// réception. Jamais supprimé : le mail reste aussi à l'archive IAMail.
+async function dossierSpecial(compteId, usage) {
+  try {
+    if (messenger.folders && messenger.folders.query) {
+      const r = await messenger.folders.query({ accountId: compteId, specialUse: [usage] });
+      if (r && r.length) return r[0];
+    }
+  } catch (e) {}
+  try {
+    const a = await messenger.accounts.get(compteId, true);
+    const pile = [].concat((a && (a.folders || (a.rootFolder && a.rootFolder.subFolders))) || []);
+    while (pile.length) {
+      const f = pile.shift();
+      if (usagesDossier(f).includes(usage)) return f;
+      pile.push(...(f.subFolders || []));
+    }
+  } catch (e) {}
+  return null;
+}
+const deplacesParNous = new Set();   // nos propres rangements : pas un geste de l'utilisateur
+async function rangerIndesirable(mid, oui) {
+  let ok = false;
+  for (const m of await messagesParIdAutonomes(mid)) {
+    try {
+      await messenger.messages.update(m.id, { junk: oui });
+      const usage = oui ? "junk" : "inbox";
+      if (!usagesDossier(m.folder).includes(usage)) {
+        const cible = await dossierSpecial(m.folder && m.folder.accountId, usage);
+        if (cible) { deplacesParNous.add(m.id); await messenger.messages.move([m.id], cible.id); }
+      }
+      ok = true;
+    } catch (e) { /* dossier introuvable, message déjà déplacé : on retentera */ }
+  }
+  return ok;
+}
+
 // --- Synchro cockpit local -> Thunderbird (boîtes non reliées) ---
 let enCours = false;
 async function synchroLocale() {
@@ -180,14 +218,17 @@ async function synchroLocale() {
     const marques = [], demarques = [];
     for (const mid of (r.a_marquer || []))   if (await poserEtiquette(mid, et.cle))   marques.push(mid);
     for (const mid of (r.a_demarquer || [])) if (await retirerEtiquette(mid, et.cle)) demarques.push(mid);
+    const spam_deplaces = [], spam_restaures = [];
+    for (const mid of (r.spam_a_deplacer || []))  if (await rangerIndesirable(mid, true))  spam_deplaces.push(mid);
+    for (const mid of (r.spam_a_restaurer || [])) if (await rangerIndesirable(mid, false)) spam_restaures.push(mid);
     const reponses_ouvertes = [];
     for (const x of (r.a_repondre || [])) {
       try { if (await ouvrirReponse(x.id, String(x.corps || ""))) reponses_ouvertes.push(x.id); } catch (e) {}
     }
-    if (marques.length || demarques.length || reponses_ouvertes.length) {
+    if (marques.length || demarques.length || reponses_ouvertes.length || spam_deplaces.length || spam_restaures.length) {
       await fetch(API + "/api/sync/confirme", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ marques, demarques, reponses_ouvertes }),
+        body: JSON.stringify({ marques, demarques, reponses_ouvertes, spam_deplaces, spam_restaures }),
       });
     }
   } catch (e) { /* compagnon éteint : on retentera au prochain tour */ }
@@ -305,6 +346,7 @@ messenger.messages.onMoved.addListener(async (origine, deplaces) => {
   const avant = idsDepuisListe(origine), apres = idsDepuisListe(deplaces);
   for (let i = 0; i < apres.length; i++) {
     const o = avant[i] || apres[i], d = apres[i];
+    if (o && deplacesParNous.delete(o.id)) continue;                    // rangé par IAMail (indésirable)
     // Un filtre qui range un mail tout juste arrivé n'est pas un geste de l'utilisateur.
     if (o && !o.read && o.date && Date.now() - new Date(o.date).getTime() < 120000) continue;
     if (o && o.folder && !dossierCollecte(o.folder)) continue;          // sortie de la corbeille, des envoyés…

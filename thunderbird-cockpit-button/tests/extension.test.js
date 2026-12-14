@@ -52,7 +52,15 @@ const attendre = ms => new Promise(r => setTimeout(r, ms));
       continueList: async id => { const a = listes.get(id) || []; return pagine(a); },
       getRaw: async id => { const x = t.messages.get(id); if (!x) throw new Error("introuvable"); return new Blob([x.brut]); },
       get: async id => enteteTb(id),
-      update: async (id, p) => { const e = t.messages.get(id).entete; if (p.tags) e.tags = p.tags; if (p.read !== undefined) e.lu = p.read; },
+      update: async (id, p) => { const e = t.messages.get(id).entete; if (p.tags) e.tags = p.tags; if (p.read !== undefined) e.lu = p.read; if (p.junk !== undefined) e.junk = p.junk; },
+      move: async (ids, dossierId) => {
+        const avant = ids.map(enteteTb);
+        for (const id of ids) { const e = t.messages.get(id).entete; const u = dossierId.endsWith("Junk") ? "junk" : "inbox"; e.usage = [u]; e.dossierChemin = dossierId; }
+        if (ecouteurs.onMoved) await ecouteurs.onMoved({ id: null, messages: avant }, { id: null, messages: ids.map(enteteTb) });
+      },
+    },
+    folders: {
+      query: async q => [{ id: q.accountId + ":/" + (q.specialUse[0] === "junk" ? "Junk" : "INBOX"), specialUse: q.specialUse }],
     },
   };
   global.fetch = async (url, init = {}) => {
@@ -60,7 +68,7 @@ const attendre = ms => new Promise(r => setTimeout(r, ms));
       const chemin = new URL(url).pathname;
       compagnon.appels.push([chemin, init.body ? JSON.parse(init.body) : null]);
       if (chemin === "/api/relie") compagnon.relie = JSON.parse(init.body);
-      if (chemin === "/api/sync/pour-client") return new Response(JSON.stringify({ etiquette: { cle: "iamail_traite", nom: "Traité IAMail", couleur: "#12b76a" }, a_marquer: [], a_demarquer: [], a_repondre: compagnon.aRepondre }));
+      if (chemin === "/api/sync/pour-client") return new Response(JSON.stringify({ etiquette: { cle: "iamail_traite", nom: "Traité IAMail", couleur: "#12b76a" }, a_marquer: [], a_demarquer: [], a_repondre: compagnon.aRepondre, spam_a_deplacer: compagnon.spam || [], spam_a_restaurer: compagnon.nonSpam || [] }));
       return new Response("{}");
     }
     return g.fetch(url, init);
@@ -163,6 +171,24 @@ const attendre = ms => new Promise(r => setTimeout(r, ms));
   verif(f1 && f1.details.body.startsWith("<html><body><p>Bonjour,</p><p>Voici le devis : [montant] &lt;TVAC&gt;.<br>Cordialement</p><blockquote>"), "brouillon au-dessus du message cité, HTML échappé");
   verif(compagnon.appels.some(a => a[0] === "/api/sync/confirme" && (a[1].reponses_ouvertes || []).includes("perso@exemple.be")), "ouverture confirmée au compagnon");
   verif(!("send" in messenger.compose) , "aucune fonction d'envoi utilisée");
+
+  console.log("7. Courrier indésirable rangé par le cockpit, puis « Pas un spam »");
+  {
+    const s1 = t.ajouter("acc3", mail({ id: "promo@pub.example", a: "prive@gmail.com" }), new Date(Date.now() - 86400000));
+    compagnon.aRepondre = []; compagnon.spam = ["promo@pub.example"]; compagnon.appels.length = 0;
+    for (const f of intervalles) f();
+    await attendre(100);
+    const e = t.messages.get(s1.id).entete;
+    verif(e.junk === true && e.usage[0] === "junk" && e.dossierChemin === "acc3:/Junk", "marqué indésirable et déplacé dans Indésirables du compte");
+    verif(compagnon.appels.some(a => a[0] === "/api/sync/confirme" && (a[1].spam_deplaces || []).includes("promo@pub.example")), "rangement confirmé au compagnon");
+    verif(!compagnon.appels.some(a => a[0] === "/api/sync/depuis-client" && (a[1].traites || []).includes("promo@pub.example")), "notre rangement n'est pas pris pour un « Traité » de l'utilisateur");
+    compagnon.spam = []; compagnon.nonSpam = ["promo@pub.example"]; compagnon.appels.length = 0;
+    for (const f of intervalles) f();
+    await attendre(100);
+    verif(e.junk === false && e.usage[0] === "inbox", "« Pas un spam » : remis en Boîte de réception");
+    verif(compagnon.appels.some(a => a[0] === "/api/sync/confirme" && (a[1].spam_restaures || []).includes("promo@pub.example")), "remise confirmée au compagnon");
+    verif(t.messages.has(s1.id), "jamais supprimé");
+  }
 
   console.log(`\n${ok} vérification(s) réussie(s), ${ko} en échec`);
   process.exit(ko ? 1 : 0);
