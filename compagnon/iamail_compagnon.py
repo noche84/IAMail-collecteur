@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.31.0"
+VERSION = "1.32.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -978,7 +978,8 @@ def sources_config(cfg):
                     "adresses": [str(a).strip().lower() for a in (b.get("adresses") or []) if "@" in str(a)],
                     "description": str(b.get("description") or ""),
                     "partagee": bool(b.get("partagee")), "ecriture": b.get("ecriture", True) is not False,
-                    "dossiers": [str(d) for d in (b.get("dossiers") or [])]})
+                    "dossiers": [str(d) for d in (b.get("dossiers") or [])],
+                    "rangements": [r for r in (b.get("rangements") or []) if isinstance(r, dict)]})
     return out
 
 
@@ -992,6 +993,63 @@ def mes_adresses(cfg):
     out = [a.lower() for a in (cfg.get("mes_adresses") or [])]
     for s_ in sources_config(cfg):
         out += [a for a in s_["adresses"] if a not in out]
+    return out
+
+
+def code_dossier(chemin):
+    """Code d'un dossier de rangement (moteur 2.5, regles.json → parametres._rangements_regle)."""
+    s_ = unicodedata.normalize("NFD", str(chemin or "").lower())
+    s_ = "".join(c for c in s_ if unicodedata.category(c) != "Mn")
+    s_ = re.sub(r"[^a-z0-9]+", "_", s_).strip("_")[:40].rstrip("_")
+    return s_ or "dossier"
+
+
+def liste_rangements(entrees, maxi=None, dmax=None):
+    """Dossiers de rangement d'une boîte → {code: {description, dossier}} dans l'ordre (2.5)."""
+    maxi = maxi if maxi is not None else int(PARAMS.get("rangements_max", 20))
+    dmax = dmax if dmax is not None else int(PARAMS.get("rangement_description_max", 200))
+    out = {}
+    for e in entrees or []:
+        desc = re.sub(r"\s+", " ", str((e or {}).get("description") or "")).strip()
+        doss = str((e or {}).get("dossier") or "").strip()
+        if not desc or not doss:
+            continue
+        if len(out) >= maxi:
+            break
+        base = code_dossier(doss)
+        code, k = base, 2
+        while code in out:
+            suf = f"_{k}"
+            code = base[:40 - len(suf)].rstrip("_") + suf
+            k += 1
+        out[code] = {"description": desc[:dmax].rstrip(" ."), "dossier": doss}
+    return out
+
+
+def rangements_txt(liste):
+    """Variable 'rangements' de entree.txt (2.5)."""
+    return "\n".join(f"- {c} : {r['description']}" for c, r in (liste or {}).items())
+
+
+def rangements_de(cfg, boite):
+    """Dossiers de rangement de la boîte d'un message : boîtes IMAP seulement (le compagnon
+    n'a la main sur le serveur que pour elles)."""
+    src = source_par_id(cfg, boite) if boite else None
+    if not src or src["type"] != "imap":
+        return {}
+    return liste_rangements(src.get("rangements"))
+
+
+def lignes_rangement(texte):
+    """« ce qui y va → dossier » (ou « -> ») par ligne. Lève ValueError sur une ligne illisible."""
+    out = []
+    for n, ligne in enumerate(str(texte or "").splitlines(), 1):
+        if not ligne.strip():
+            continue
+        parts = re.split(r"\s*(?:→|->)\s*", ligne.strip(), maxsplit=1)
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise ValueError(f"dossiers de rangement, ligne {n} : écris « ce qui y va → dossier »")
+        out.append({"description": parts[0].strip()[:300], "dossier": parts[1].strip()[:255]})
     return out
 
 
@@ -1011,7 +1069,8 @@ def enregistrer_sources(cfg, sources):
     propres = []
     for s_ in sources:
         x = {k: v for k, v in s_.items() if k in ("id", "type", "nom", "adresses", "description",
-                                                  "partagee", "ecriture", "dossiers", "imap")}
+                                                  "partagee", "ecriture", "dossiers", "imap",
+                                                  "rangements")}
         if isinstance(x.get("imap"), dict):
             x["imap"] = {k: v for k, v in x["imap"].items() if k != "mot_de_passe"}
         propres.append(x)
@@ -1529,6 +1588,10 @@ COLONNES_ANALYSE = {
     "spam": "TEXT",
     "boite": "TEXT",        # source (boîte) d'où vient le message : id de « sources » (1.31)
     "traite_par": "TEXT",   # boîte partagée : collègue qui l'a traité (mot-clé IMAP)
+    # Dossier de rangement (moteur 2.5) : a_ranger → range | echec ; a_remettre → remis ;
+    # refuse = « Remettre en boîte de réception » avant rangement (plus jamais rangé d'office).
+    "rangement": "TEXT",
+    "rangement_vers": "TEXT",
 }
 
 
@@ -2485,7 +2548,8 @@ def _pre_classement_txt(row):
     return ", ".join(parts)
 
 
-def construire_entree_ia(cfg, row, profil, fils, aujourdhui, attente=None, exemples=""):
+def construire_entree_ia(cfg, row, profil, fils, aujourdhui, attente=None, exemples="",
+                         rangements=""):
     """Message utilisateur envoyé à l'IA : rend entree.txt avec les formats du README."""
     tpl = _charger_gabarit(cfg, "entree.txt")
     max_ex = _extrait_max(cfg)
@@ -2509,6 +2573,7 @@ def construire_entree_ia(cfg, row, profil, fils, aujourdhui, attente=None, exemp
         "pre_classement": _pre_classement_txt(row),
         "signaux": _signaux_txt(row.get("signaux")),
         "exemples": exemples or "",
+        "rangements": rangements or "",       # moteur 2.5 : dossiers de rangement de la boîte
         "de": (_adresses_spec(row.get("de_adresse")) or [row.get("de_adresse") or ""])[0],
         "a": _adresses_txt(row.get("destinataires"), maxi),
         "cc": _adresses_txt(row.get("copies"), maxi),
@@ -2669,6 +2734,12 @@ def cmd_analyser_ia(args):
     if fournisseur == "mock":       # le bouchon ne connaît que les extensions du compagnon
         exts = [e for e in exts if e.get("nom") in EXTENSIONS_COMPAGNON]
     systeme = systeme_ia(cfg, exts)
+    # Moteur 2.5 : extension « rangement » ajoutée pour les messages d'une boîte qui a des
+    # dossiers de rangement (prompt et entrée de la 2.4 sinon).
+    ext_rangement = next((e for e in charger_extensions(dict(cfg, extensions=["rangement"]))
+                          if e.get("nom") == "rangement"), None)
+    systeme_rangement = (systeme_ia(cfg, sorted(exts + [ext_rangement], key=lambda e: e["nom"]))
+                         if ext_rangement else None)
     taxo_noms = set(CAT_PAR_CODE)
     aujourdhui = datetime.now().strftime("%Y-%m-%d")
     profils, fils, attente = profils_expediteurs(cx)
@@ -2710,6 +2781,7 @@ def cmd_analyser_ia(args):
         if n_vu:
             cx.commit()           # un message à la fois : jamais de verrou tenu pendant les appels IA
         row = dict(zip(cols, r))
+        rangs, exts_m = {}, exts
         row["dernier_envoi"] = dernier_envoi(row, envois)   # moteur 2.4 (dossier Envoyés)
         spec = (_adresses_spec(row["de_adresse"] or "") or [""])[0]
         profil = profils.get(spec)
@@ -2718,13 +2790,16 @@ def cmd_analyser_ia(args):
             if fournisseur == "mock":
                 ok, res, err = valider_sortie(ia_bouchon(row, profil), taxo_noms, exts)
             else:
+                rangs = rangements_de(cfg, row.get("boite")) if ext_rangement else {}
+                exts_m = sorted(exts + [ext_rangement], key=lambda e: e["nom"]) if rangs else exts
+                systeme_m = systeme_rangement if rangs else systeme
                 entree = construire_entree_ia(
                     cfg, row, profil, fils, aujourdhui, attente,
-                    _exemples_txt(exemples_pertinents(cx, row)))
+                    _exemples_txt(exemples_pertinents(cx, row)), rangements_txt(rangs))
                 ok = False
                 for essai in (1, 2):      # une seconde chance si la réponse est hors contrat
                     try:
-                        brut = _extraire_json(appeler_mistral(cfg_ia, systeme, entree))
+                        brut = _extraire_json(appeler_mistral(cfg_ia, systeme_m, entree))
                     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError):
                         raise
                     except Exception as e:
@@ -2732,7 +2807,7 @@ def cmd_analyser_ia(args):
                         continue
                     # Validation stricte : une réponse non conforme (ou un mail piégé)
                     # ne pilote jamais le cockpit.
-                    ok, res, err = valider_sortie(brut, taxo_noms, exts)
+                    ok, res, err = valider_sortie(brut, taxo_noms, exts_m)
                     if ok:
                         break
             pannes = 0
@@ -2760,8 +2835,16 @@ def cmd_analyser_ia(args):
         case = deduire_case_topo(res["urgence"], res["echeance"],
                                  bool(res["action_attendue"]), aujourdhui)
         # Champs des extensions actives, conservés en JSON (rien n'est perdu).
-        cles_ext = [k for e in exts for k in e.get("requis", [])]
+        cles_ext = [k for e in (exts_m if fournisseur != "mock" else exts) for k in e.get("requis", [])]
         ext_vals = {k: res.get(k) for k in cles_ext}
+        # Rangement sur le serveur (README du moteur, règle 2) : code connu, confiance haute,
+        # hors indésirables, premier jugement seulement.
+        if (fournisseur != "mock" and not getattr(args, "retout", False) and rangs
+                and res.get("rangement") in rangs and res["confiance"] == "haute"
+                and res["categorie"] not in CATEGORIES_INDESIRABLES):
+            cx.execute("UPDATE messages SET rangement='a_ranger', rangement_vers=? "
+                       "WHERE message_id=? AND rangement IS NULL AND etat IS NULL",
+                       (rangs[res["rangement"]]["dossier"], row["message_id"]))
         cx.execute(
             """UPDATE messages SET ia_categorie=?, ia_urgence=?, ia_action=?, ia_tache=?,
                ia_echeance=?, ia_justification=?, case_topo=?, ia_resume=?, ia_question=?,
@@ -2952,6 +3035,14 @@ def selectionner_spams(cx, jours=SPAM_JOURS, maintenant=None):
         (*CATEGORIES_INDESIRABLES, depuis)).rowcount
     cx.commit()
     return n
+
+
+def remettre_en_boite(cx, mid):
+    """« Remettre en boîte de réception » (dossier de rangement) : déjà rangé → retour demandé
+    au serveur ; pas encore rangé → abandonné. Plus jamais rangé d'office."""
+    cx.execute("UPDATE messages SET rangement=CASE WHEN rangement='range' THEN 'a_remettre' "
+               "ELSE 'refuse' END WHERE message_id=?", (mid,))
+    cx.commit()
 
 
 def marquer_spam(cx, mid, oui):
@@ -3205,6 +3296,8 @@ def etat_boites(cfg):
     for s_ in sources_config(cfg):
         x = {k: s_.get(k) for k in ("id", "type", "nom", "adresses", "description",
                                      "partagee", "ecriture", "dossiers")}
+        x["rangements"] = "\n".join(f"{r.get('description', '')} → {r.get('dossier', '')}"
+                                    for r in s_.get("rangements") or [])
         if s_["type"] == "imap" and imap:
             i = {k: v for k, v in (s_.get("imap") or {}).items() if k != "mot_de_passe"}
             x["imap"] = i
@@ -3234,12 +3327,14 @@ def _source_depuis_formulaire(f, existante=None):
     imap_["adresse"] = adresse
     if f.get("dossiers") is not None:
         imap_["dossiers"] = [d.strip() for d in re.split(r"[\n,;]+", str(f.get("dossiers") or "")) if d.strip()]
+    rangements = (lignes_rangement(f.get("rangements")) if f.get("rangements") is not None
+                  else (existante or {}).get("rangements") or [])
     ident = (existante or {}).get("id") or re.sub(r"[^a-z0-9@._-]", "", adresse)
     return {"id": ident, "type": "imap", "nom": str(f.get("nom") or adresse).strip()[:80],
             "adresses": [adresse] + [a for a in (existante or {}).get("adresses", []) if a != adresse],
             "description": str(f.get("description") or "").strip()[:600],
             "partagee": bool(f.get("partagee")), "ecriture": f.get("ecriture", True) is not False,
-            "dossiers": [], "imap": imap_}
+            "dossiers": [], "imap": imap_, "rangements": rangements}
 
 
 def action_boites(cfg, c):
@@ -3328,12 +3423,12 @@ def cockpit_liste(db, vue="atraiter", non_lus=False, depuis=None, infos=None, jo
     cols = ["id", "de", "sujet", "date", "resume", "tache", "echeance", "ia_urgence",
             "question", "non_lu", "ia_source", "urgence", "pour_moi", "important",
             "ia_action", "justification", "ia_extensions", "raison", "corrige_at",
-            "precision", "expediteur_humain", "bulk", "spam", "boite"]
+            "precision", "expediteur_humain", "bulk", "spam", "boite", "rangement", "rangement_vers"]
     rows = cx.execute(
         f"""SELECT message_id, de_adresse, sujet, date_mail, ia_resume, ia_tache,
             ia_echeance, ia_urgence, ia_question, non_lu, ia_source, urgence, pour_moi,
             important, ia_action, ia_justification, ia_extensions, raison, corrige_at,
-            precision, expediteur_humain, bulk, spam, boite
+            precision, expediteur_humain, bulk, spam, boite, rangement, rangement_vers
             FROM messages WHERE {' AND '.join(conds)} ORDER BY date_mail DESC
             {'LIMIT 500' if vue == 'masse' else ''}""",
         params).fetchall()
@@ -3929,7 +4024,7 @@ def faire_cockpit_handler(cfg):
                 etat_relie.update(enregistrer_relie(cfg, c))
                 return self._json({"ok": True, **etat_relie})
             ecritures = ("/api/preciser", "/api/corriger", "/api/reglages", "/api/action",
-                         "/api/sync/confirme", "/api/sync/depuis-client", "/api/brouillon", "/api/repondre", "/api/spam")
+                         "/api/sync/confirme", "/api/sync/depuis-client", "/api/brouillon", "/api/repondre", "/api/spam", "/api/rangement")
             if etat_relie["relie"] and (self.path in ecritures
                                         or (self.path == "/api/rejuger" and not c.get("compter"))):
                 # Relié à GesEnt : GesEnt fait foi, le cockpit local est en lecture seule.
@@ -4028,6 +4123,11 @@ def faire_cockpit_handler(cfg):
                 self._json({"ok": True})
             elif self.path == "/api/boites":
                 self._json(*action_boites(cfg, c))
+            elif self.path == "/api/rangement":
+                cx = _ouvrir_db(db)
+                remettre_en_boite(cx, mid)
+                cx.close()
+                self._json({"ok": True})
             elif self.path == "/api/spam":
                 cx = _ouvrir_db(db)
                 marquer_spam(cx, mid, bool(c.get("oui")))
@@ -4260,6 +4360,9 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
   <label><input type="checkbox" id="i-partagee"> Boîte partagée avec des collègues : « Traité » et indésirables visibles par tous, avec ton nom</label>
   <label><input type="checkbox" id="i-ecriture" checked> Écrire sur le serveur (« Traité », lu, indésirables) — décoché : lecture seule</label>
   <label for="i-dossiers">Dossiers relevés (vide = boîte de réception ; * = tous)</label><input type="text" id="i-dossiers">
+  <label for="i-rangements">Dossiers de rangement (une règle par ligne : ce qui y va → dossier)</label>
+  <textarea id="i-rangements" style="min-height:60px" placeholder="Certificats médicaux → OPC/Certificats&#10;Factures de fournisseurs → Compta/Factures"></textarea>
+  <div class="aide">L'IA range seulement quand elle est sûre d'elle ; le message reste ici avec sa tâche. Le dossier doit exister sur le serveur.</div>
   <div class="btns"><button id="i-tester">Tester la connexion</button><button class="ok" id="i-ok">Enregistrer</button>
     <button id="i-retirer" style="display:none" title="Arrête de relever cette boîte ; les mails déjà archivés restent">Retirer</button><button id="i-annuler">Fermer</button></div>
   <div class="aide" id="i-etat"></div>
@@ -4305,6 +4408,11 @@ const freqBadge=it=> it.actif
 
 const spamBadge=it=>['a_deplacer','deplace'].includes(it.spam)
   ? `<span class="badge" title="Rangé dans « Indésirables » de ton logiciel de mail (toujours archivé)">🚫 indésirable${it.spam==='a_deplacer'?' (rangement en cours)':''}</span>`:'';
+const rangBadge=it=>({a_ranger:`<span class="badge" title="Sera rangé sur le serveur au prochain cycle">📁 → ${esc(it.rangement_vers||'')}</span>`,
+  range:`<span class="badge" title="Rangé sur le serveur (la tâche reste ici)">📁 ${esc(it.rangement_vers||'')}</span>`,
+  echec:`<span class="badge" style="color:#b42318" title="${esc(it.rangement_vers||'')}">📁 rangement impossible</span>`,
+  a_remettre:'<span class="badge">📥 retour en boîte de réception…</span>'})[it.rangement]||'';
+const rangBtn=it=>['a_ranger','range','echec'].includes(it.rangement)?'<button class="mini" data-a="remettre_boite" title="Le remettre dans la boîte de réception ; il ne sera plus rangé d’office">Remettre en boîte de réception</button>':'';
 const spamBtn=it=>['a_deplacer','deplace'].includes(it.spam)
   ? '<button class="mini" data-a="pas_spam" title="Le remettre dans la Boîte de réception ; il ne sera plus rangé d’office">Pas un spam</button>'
   : '<button class="mini" data-a="spam" title="Le ranger dans « Indésirables » de ton logiciel de mail (il reste archivé)">🚫 Indésirable</button>';
@@ -4320,7 +4428,7 @@ function btns(it){
      <button class="pri" data-a="ouvrir">Ouvrir l'email</button>
      <button data-a="brouillon" title="L'IA prépare une réponse ; tu la relis et l'envoies toi-même">✍ Préparer une réponse</button>
      <button data-a="deleguer">Déléguer…</button>
-     <button class="ok" data-a="traite">Traité</button>${rem}${corr}${spamBtn(it)}</div>`;
+     <button class="ok" data-a="traite">Traité</button>${rem}${corr}${spamBtn(it)}${rangBtn(it)}</div>`;
 }
 function brancher(el,it){el.querySelectorAll('button').forEach(b=>b.onclick=()=>action(it,b.dataset.a,el,b));
   const champ=el.querySelector('.prec input');
@@ -4350,7 +4458,7 @@ function carte(it){
   const why=it.justification?`<div class="why">${esc(it.justification)}</div>`:'';
   d.innerHTML=`<div class="tache">${esc(titre)}${ech}${evBadge(it)}${nl}</div>${res}
    ${it.sujet&&it.sujet!==titre?`<div class="sujet">${esc(it.sujet)}</div>`:''}
-   <div class="meta">${esc(it.de)} · ${esc(it.date_txt)} ${boiteBadge(it)}${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${attBadge}${repBadge}${srcBadge(it)}</div>${why}${q}${btns(it)}`;
+   <div class="meta">${esc(it.de)} · ${esc(it.date_txt)} ${boiteBadge(it)}${rangBadge(it)}${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${attBadge}${repBadge}${srcBadge(it)}</div>${why}${q}${btns(it)}`;
   brancher(d,it);return d;
 }
 function groupe(items){
@@ -4371,7 +4479,7 @@ function groupe(items){
     const r=document.createElement('div');r.className='item row';r.style.border='0';r.style.margin='0';r.style.borderRadius='0';
     r.classList.remove('haute','normale');
     const nl=it.non_lu===1?'<span class="badge">non lu</span>':'';
-    r.innerHTML=`<div class="who">${esc(it.de)} — ${esc(it.tache||it.resume||it.sujet)}${evBadge(it)}${nl} ${boiteBadge(it)}${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${srcBadge(it)}</div>${btns(it)}`;
+    r.innerHTML=`<div class="who">${esc(it.de)} — ${esc(it.tache||it.resume||it.sujet)}${evBadge(it)}${nl} ${boiteBadge(it)}${rangBadge(it)}${freqBadge(it)}${spamBadge(it)}${quiBadge(it)}${srcBadge(it)}</div>${btns(it)}`;
     brancher(r,it);g.appendChild(r);
   }
   return g;
@@ -4382,6 +4490,7 @@ async function actionGroupe(items,a,g){
   g.remove();total-=items.length;maj();
 }
 async function action(it,a,el,bouton){
+  if(a==='remettre_boite'){await api('/api/rangement',{id:it.id});charger();return;}
   if(a==='spam'||a==='pas_spam'){await api('/api/spam',{id:it.id,oui:a==='spam'});charger();return;}
   if(['plus','moins','pas_pour_moi','pour_moi'].includes(a)){await api('/api/corriger',{id:it.id,quoi:a});charger();return;}
   if(a==='preciser'){
@@ -4529,14 +4638,14 @@ function ouvrirBoite(b){boiteEnCours=b||null;const i=(b&&b.imap)||{};
   $('i-fournisseur').value=i.fournisseur||'infomaniak';$('i-serveur').value=i.serveur||'';$('i-port').value=i.port||993;
   $('i-identifiant').value=i.identifiant||'';$('i-mdp').value='';$('i-description').value=(b&&b.description)||'';
   $('i-partagee').checked=!!(b&&b.partagee);$('i-ecriture').checked=!(b&&b.ecriture===false);
-  $('i-dossiers').value=(i.dossiers||[]).join(', ');
+  $('i-dossiers').value=(i.dossiers||[]).join(', ');$('i-rangements').value=(b&&b.rangements)||'';
   $('i-mdp-etat').textContent=b?(b.mot_de_passe?'enregistré':'absent'):'';
   $('i-retirer').style.display=b?'':'none';$('i-etat').textContent='';
   majHebergeur();if(i.serveur&&!boites.prereglages[i.fournisseur||''])$('i-fournisseur').value='autre';
   $('dlgboite').showModal();}
 function formBoite(){return {adresse:$('i-adresse').value.trim(),nom:$('i-nom').value.trim(),fournisseur:$('i-fournisseur').value,
   serveur:$('i-serveur').value.trim(),port:+$('i-port').value||993,identifiant:$('i-identifiant').value.trim(),
-  description:$('i-description').value.trim(),partagee:$('i-partagee').checked,ecriture:$('i-ecriture').checked,dossiers:$('i-dossiers').value};}
+  description:$('i-description').value.trim(),partagee:$('i-partagee').checked,ecriture:$('i-ecriture').checked,dossiers:$('i-dossiers').value,rangements:$('i-rangements').value};}
 $('i-fournisseur').onchange=majHebergeur;
 $('r-ajout-boite').onclick=()=>ouvrirBoite(null);
 $('i-annuler').onclick=()=>$('dlgboite').close();

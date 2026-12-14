@@ -1,8 +1,8 @@
 {
   "_commentaire": "Identité versionnée du moteur de tri partagé. Lu par chaque harnais (GesEnt PHP, compagnon Python). La version est inscrite dans chaque jugement et transmise à chaque ingestion (table moteur_versions côté GesEnt). Indépendante de la version d'un harnais. Toute modification d'un fichier listé → incrémenter 'version' et recalculer 'sha256' (README.md).",
   "nom": "moteur-tri-iaemail",
-  "version": "2.4.0",
-  "date": "2026-11-20",
+  "version": "2.5.0",
+  "date": "2026-12-14",
   "depot_reference": "noche84/gesent — resources/moteur/",
   "fichiers": [
     "prompt.txt",
@@ -14,19 +14,21 @@
     "extensions/chantier.json",
     "topo.txt",
     "extensions/evenement.json",
-    "extensions/portee.json"
+    "extensions/portee.json",
+    "extensions/rangement.json"
   ],
   "sha256": {
     "prompt.txt": "652e1bcc508786e30923ee7869481c9a8f0c6dc4e874faf68c3ec857f3fbfbc8",
-    "entree.txt": "50b87e21acced8b45450d1f4f5cbf49a8a7b4e556c05f5cf8872107443801d7f",
-    "regles.json": "d77dbba2881f8442313944e7ac9b611079dc51f03c7b39b0da5b563c97b02ea7",
+    "entree.txt": "0b5e9bce585e956b2989754e3eee8e2f327f842cec06623bb8b92c984e23c00c",
+    "regles.json": "4cb88cec964101c1d300e0c5816b90603ef5515c2563c5091183a154198b4d1d",
     "taxonomie.json": "39ecd380f7f6ca36bf8b20d8e02e8a6c067c89cda32e548d3725083fefa9855b",
     "sortie.schema.json": "468396b03b48215ddcfbb0b453eb89b79eddb5217b3e0b333edca74cb73b20d0",
     "extensions/action.json": "b9b297370bc5c3742a797bc492f62226f7f1bb682359cff96ef137cbc6b7db99",
     "extensions/chantier.json": "242d51776b342b82a99d6fb1a7839b7f2353032aaebc49a3b9688ae153a9689b",
     "topo.txt": "46a16fea7aeba5d099b442279255b34dd9107bea0d51e8e3dbc0f48a4409e624",
     "extensions/evenement.json": "7b3f043bac74cbe714bce8d6ecd9d9becd553902eba618eb0127fc32ae354b36",
-    "extensions/portee.json": "b78418fac1b9472d1d5ef9bd45aff7eb66ff298684b42e5b3c4d76524a1349c7"
+    "extensions/portee.json": "b78418fac1b9472d1d5ef9bd45aff7eb66ff298684b42e5b3c4d76524a1349c7",
+    "extensions/rangement.json": "50f254d89dac07f17158c7c561cfa6a0d2a2e7a9a3a1b0216367cb8d1c4c3dd8"
   },
   "formats": {
     "regles": 3,
@@ -37,7 +39,8 @@
     "action": "extensions/action.json",
     "chantier": "extensions/chantier.json",
     "evenement": "extensions/evenement.json",
-    "portee": "extensions/portee.json"
+    "portee": "extensions/portee.json",
+    "rangement": "extensions/rangement.json"
   },
   "codes_urgence": [
     "critique",
@@ -56,7 +59,8 @@
       "tests/entree/memoire.json",
       "tests/entree/profil.json",
       "tests/entree/precision.json",
-      "tests/entree/relances.json"
+      "tests/entree/relances.json",
+      "tests/entree/rangements.json"
     ]
   },
   "rupture_depuis_1x": [
@@ -104,6 +108,11 @@
       "relances : seuls les messages reçus après la dernière réponse du destinataire dans le fil comptent ; vecteurs tests/entree/relances.json.",
       "precision : nouvelle variable (ligne PRÉCISION DU DESTINATAIRE après RÉPONSE ATTENDUE), precision_max = 500 ; vecteurs tests/entree/precision.json. Exemple portant une précision : ligne supplémentaire, même boîte seulement.",
       "Tous ces ajouts sont facultatifs : sans Envoyés ni précision, l'entrée est identique à la 2.3 (sauf l'arrondi du pourcentage, aligné)."
+    ],
+    "2.5.0": [
+      "Extension 'rangement' : activée message par message, quand la boîte du message a des dossiers de rangement (description en langage naturel + chemin du dossier) ; sortie 'rangement' = code ou 'aucun', code inconnu = 'aucun'.",
+      "entree.txt : nouvelle variable facultative 'rangements' (bloc DOSSIERS DE RANGEMENT après la jurisprudence) ; règle de rendu regles.json → parametres._rangements_regle ; vecteurs tests/entree/rangements.json. Vide → entrée identique à la 2.4.",
+      "Rangement sur le serveur (README) : indésirables (spam/hameconnage jugé par l'IA, non important, ni corrigé ni refusé) → dossier Indésirables ; dossier de rangement si code connu ET confiance haute ; MOVE seulement, jamais de suppression ; « Remettre en boîte de réception » = retour + plus jamais rangé d'office. Messages jugés à l'arrivée seulement."
     ]
   },
   "topo": "topo.txt"

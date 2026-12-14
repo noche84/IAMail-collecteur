@@ -1152,8 +1152,8 @@ class FauxImap:
         return uid
 
     def list(self):
-        return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Junk) "/" "Junk"',
-                      b'(\\HasNoChildren \\Sent) "/" "Sent"']
+        attr = {"Junk": b" \\Junk", "Sent": b" \\Sent"}
+        return "OK", [b'(\\HasNoChildren%s) "/" "%s"' % (attr.get(n, b""), n.encode()) for n in self.boites]
 
     def select(self, nom, readonly=False):
         self.cur = nom.strip('"')
@@ -1368,6 +1368,91 @@ class ImapDirect(Base):
         ids = lambda b: {y["id"] for x in M.cockpit_liste(self.cfg["base_sqlite"], boite=b) for y in x["items"]}
         self.assertEqual(ids("liege@opc.be"), {"a1@x"})
         self.assertIn("autre@x", ids(None))
+
+
+class RangementDossiers(ImapDirect):
+    """Moteur 2.5 : dossiers de rangement décrits en langage naturel (boîtes IMAP)."""
+
+    def importer(self):
+        super().importer()
+        M.cmd_analyser(types.SimpleNamespace(config=str(self.cfg_path), retout=False, silencieux=True))
+
+    def setUp(self):
+        super().setUp()
+        self.srv.boites["Compta/Factures"] = {"uv": 11, "suivant": 1, "msgs": {}}
+        brut = json.loads(self.cfg_path.read_text())
+        brut["sources"][0]["rangements"] = [{"description": "Factures de fournisseurs", "dossier": "Compta/Factures"}]
+        self.cfg_path.write_text(json.dumps(brut))
+        self.cfg = M.charger_config(self.cfg_path)
+        self.src = M.sources_config(self.cfg)[0]
+
+    def test_vecteurs_communs(self):
+        cas = json.loads((ICI.parent.parent / "moteur/tests/entree/rangements.json").read_text(encoding="utf-8"))["cas"]
+        for c in cas:
+            self.assertEqual(M.rangements_txt(M.liste_rangements(c["entree"])), c["attendu"], c["cas"])
+
+    def test_ia_choisit_le_dossier_puis_deplacement_et_retour(self):
+        self.srv.ajouter("INBOX", _brut("f1@x", sujet="Facture mars"))
+        self.srv.ajouter("INBOX", _brut("f2@x", sujet="Facture ?"))
+        self.importer()
+        appels = []
+
+        def ia(cfg_ia, systeme, entree):
+            appels.append((systeme, entree))
+            conf = "haute" if "Facture mars" in entree else "moyenne"
+            return json.dumps(dict(BON, categorie="facturation", rangement="compta_factures", confiance=conf))
+        M.appeler_mistral = ia
+        self.analyser_ia()
+        self.assertEqual(len(appels), 2)
+        self.assertTrue(all("RANGEMENT :" in s_ and "- compta_factures : Factures de fournisseurs" in e for s_, e in appels))
+        self.assertEqual((self.col("f1@x", "rangement"), self.col("f1@x", "rangement_vers")), ("a_ranger", "Compta/Factures"))
+        self.assertIsNone(self.col("f2@x", "rangement"))                     # confiance moyenne : pas rangé
+        self.assertEqual(json.loads(self.col("f1@x", "ia_extensions"))["rangement"], "compta_factures")
+
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        self.assertEqual(len(self.srv.boites["Compta/Factures"]["msgs"]), 1)
+        self.assertEqual((self.col("f1@x", "rangement"), self.col("f1@x", "source_ref")),
+                         ("range", "liege@opc.be|Compta/Factures|11|1"))
+        self.assertIsNone(self.col("f1@x", "etat"))                          # toujours à traiter
+        # « Traité » suit le message dans son nouveau dossier
+        self.cx.execute("UPDATE messages SET etat='traite' WHERE message_id='f1@x'"); self.cx.commit()
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        self.assertIn("TraiteIAMail", self.srv.boites["Compta/Factures"]["msgs"][1]["flags"])
+        # « Remettre en boîte de réception »
+        M.remettre_en_boite(self.cx, "f1@x")
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        self.assertEqual(len(self.srv.boites["Compta/Factures"]["msgs"]), 0)
+        self.assertEqual(self.col("f1@x", "rangement"), "remis")
+        self.assertTrue(self.col("f1@x", "source_ref").startswith("liege@opc.be|INBOX|7|"))
+
+    def test_sans_dossiers_entree_de_la_2_4_et_dossier_absent(self):
+        brut = json.loads(self.cfg_path.read_text())
+        brut["sources"][0]["rangements"] = []
+        self.cfg_path.write_text(json.dumps(brut))
+        self.srv.ajouter("INBOX", _brut("f1@x"))
+        self.importer()
+        appels = []
+        M.appeler_mistral = lambda c, s_, e: (appels.append((s_, e)), json.dumps(BON))[1]
+        self.analyser_ia()
+        self.assertNotIn("RANGEMENT", appels[0][0] + appels[0][1])
+        # Dossier configuré mais absent du serveur : échec noté, rien n'est perdu
+        self.cx.execute("UPDATE messages SET rangement='a_ranger', rangement_vers='Inexistant'"); self.cx.commit()
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        self.assertEqual(self.col("f1@x", "rangement"), "echec")
+        self.assertEqual(len(self.srv.boites["INBOX"]["msgs"]), 1)
+
+    def test_formulaire(self):
+        self.assertEqual(M.lignes_rangement("A → B\n\nC -> D/E"),
+                         [{"description": "A", "dossier": "B"}, {"description": "C", "dossier": "D/E"}])
+        with self.assertRaises(ValueError):
+            M.lignes_rangement("sans flèche")
+        r, code = M.action_boites(self.cfg, {"action": "enregistrer", "id": "liege@opc.be",
+                                             "source": {"adresse": "liege@opc.be", "fournisseur": "infomaniak",
+                                                        "rangements": "Certificats → OPC/Certificats"}})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(json.loads(self.cfg_path.read_text())["sources"][0]["rangements"],
+                         [{"description": "Certificats", "dossier": "OPC/Certificats"}])
+        self.assertEqual(M.etat_boites(self.cfg)["sources"][0]["rangements"], "Certificats → OPC/Certificats")
 
 
 class PageCockpit(unittest.TestCase):

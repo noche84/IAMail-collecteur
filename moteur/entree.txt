@@ -21,6 +21,10 @@ SIGNAUX REPÉRÉS : {{signaux}}
 MESSAGES SEMBLABLES DÉJÀ CLASSÉS PAR UNE PERSONNE (jurisprudence) :
 {{exemples}}
 {{/exemples}}
+{{#rangements}}
+DOSSIERS DE RANGEMENT DU DESTINATAIRE (code : ce qui y va) :
+{{rangements}}
+{{/rangements}}
 --- EMAIL ---
 De : {{de}}
 À : {{a}}

@@ -228,6 +228,19 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
 
+## Nouveautés 1.32 — moteur 2.5 : dossiers de rangement (boîtes IMAP)
+
+- Par boîte IMAP, **dossiers de rangement** décrits en langage naturel (⚙ Réglages →
+  Boîtes) : « Certificats médicaux → OPC/Certificats », une règle par ligne.
+- L'IA choisit le dossier (extension `rangement` du moteur 2.5, activée seulement pour les
+  messages d'une boîte qui en a) ; le compagnon ne range qu'en **confiance haute**, jamais un
+  indésirable (qui va aux Indésirables), au premier jugement seulement — même règle que
+  GesEnt (README du moteur, « Rangement sur le serveur »).
+- `MOVE` sur le serveur, jamais de suppression ; la référence suit le message : « Traité »,
+  lu / non lu continuent dans son nouveau dossier, et il reste au cockpit avec sa tâche
+  (badge 📁). **Remettre en boîte de réception** l'annule (plus jamais rangé d'office).
+- Dossier absent ou serveur sans `MOVE` : « rangement impossible », rien n'est perdu.
+
 ## Nouveautés 1.31 — boîtes IMAP directes, plusieurs boîtes par poste
 
 - **IMAP direct** (Infomaniak, OVH, Combell, Gmail avec mot de passe d'application…) :

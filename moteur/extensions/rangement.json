@@ -1,0 +1,15 @@
+{
+  "_commentaire": "Extension 'rangement' du moteur de tri (2.5) : le destinataire décrit en langage naturel les dossiers de sa boîte (« factures fournisseurs → Compta/Factures ») ; l'IA choisit le code du dossier qui convient, ou 'aucun'. Activée par le harnais SEULEMENT pour un message dont la boîte a des dossiers de rangement (variable 'rangements' de entree.txt). Le harnais ne range que si le code est dans la liste ET confiance = haute (README, « Rangement sur le serveur »).",
+  "nom": "rangement",
+  "consigne": "- RANGEMENT : si l'entrée liste des DOSSIERS DE RANGEMENT, choisis dans \"rangement\" le code du dossier dont la description correspond clairement à ce message (son contenu, pas seulement un mot de l'objet) ; \"aucun\" si aucun ne correspond, au moindre doute, ou pour un message classé spam ou hameconnage (il ira aux indésirables). Ranger ne dispense pas de juger : action_attendue, urgence et échéance restent celles du message.",
+  "format": "\"rangement\": \"code d'un dossier de rangement|aucun\"",
+  "proprietes": {
+    "rangement": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,40}$"
+    }
+  },
+  "requis": [
+    "rangement"
+  ]
+}

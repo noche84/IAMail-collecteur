@@ -18,7 +18,7 @@ n'en ont pas besoin. On modifie la logique **ici**, jamais dans un seul harnais.
 | `prompt.txt` | Consignes de l'IA (message système). Gabarit : deux emplacements d'extension. |
 | `entree.txt` | Gabarit du message envoyé à l'IA pour UN email. |
 | `sortie.schema.json` | Contrat du tronc commun de la réponse IA + ordre de validation. |
-| `extensions/*.json` | Champs supplémentaires facultatifs (`action`, `chantier`, `evenement`, `portee`) : consigne, format, schéma. |
+| `extensions/*.json` | Champs supplémentaires facultatifs (`action`, `chantier`, `evenement`, `portee`, `rangement`) : consigne, format, schéma. |
 | `topo.txt` | Consignes de l'IA pour **rédiger le topo** du matin à partir des jugements (2.2). |
 | `tests/` | Jeu de conformité commun : chaque harnais doit le passer intégralement. |
 
@@ -71,6 +71,7 @@ PHP du brief GesEnt).
 | `pre_classement` | éléments joints par `, ` dans cet ordre : `à moi` / `en copie` / `diffusion` ; `expéditeur humain` / `expéditeur automatique` ; `courrier de masse` si bulk ; `marqué important` si important ; `soupçon d'hameçonnage (Reply-To d'un autre domaine)` si suspect |
 | `signaux` | `aucun`, ou pour chaque signal : `« {expression} » ({niveau}, monte)` / `(…, baisse)` / `(…, monte — ignoré : expéditeur automatique ou masse)`, joints par `, ` |
 | `exemples` | facultatif (apprentissage) : messages semblables déjà classés ou corrigés par une personne, `exemples_max` au plus, une entrée par exemple : `- De <{adresse}> — « {objet, 120 car.} » — {extrait, 200 car.}` puis, à la ligne, `  → categorie: {code}, urgence: {code}` (+ `, action_attendue: false (le destinataire a indiqué que ce n'était pas à lui d'agir)` pour une correction « pas pour moi ») **(2.4)** : un exemple qui porte une précision du destinataire ajoute la ligne `  → précision du destinataire : « {texte, 200 car.} »` ; une précision ne sert d'exemple que pour la **même boîte** (sur une boîte partagée, « c'est pour moi » ne vaut pas pour les collègues) |
+| `rangements` | facultatif (2.5) : dossiers de rangement **de la boîte du message**, décrits en langage naturel par le destinataire. Une ligne `- {code} : {description}` par dossier ; règle exacte (code tiré du chemin du dossier, doublons, coupures, maximum) dans `regles.json` → `parametres._rangements_regle` ; vecteurs : `tests/entree/rangements.json`. Vide → le bloc disparaît et l'entrée est identique à la 2.4. Fournie seulement avec l'extension `rangement` activée pour ce message |
 | `de`, `a`, `cc` | adresses nues ; `a` et `cc` joints par `, `, au plus `ia_destinataires_max`, puis ` et {n} autre(s)` |
 | `objet` | objet décodé |
 | `date_mail` | `AAAA-MM-JJ HH:MM` dans le fuseau de l'utilisateur |
@@ -82,7 +83,8 @@ PHP du brief GesEnt).
 Tronc commun (`sortie.schema.json`) : `categorie`, `urgence`, `action_attendue`,
 `tache`, `echeance`, `justification`, `resume`, `question`, `confiance`.
 Extensions actives : leurs propriétés s'ajoutent (`action`, `chantier`, `evenement`,
-`portee`). Le compagnon IAMail active toujours `evenement` et `portee`.
+`portee`, `rangement`). Le compagnon IAMail active toujours `evenement` et `portee` ;
+`rangement` est activée **message par message**, quand sa boîte a des dossiers de rangement.
 
 La **case du topo** (maintenant / cette semaine / ce mois) n'est pas demandée à
 l'IA : elle se **déduit** de l'urgence, de l'échéance et d'`action_attendue`
@@ -183,6 +185,29 @@ CHIFFRES : …
   éléments, même ordre) en cas de panne, de réponse inutilisable ou sans IA.
 - Seuls des résumés déjà produits par le tri partent chez le fournisseur IA ; la
   synthèse vocale reste locale.
+
+## Rangement sur le serveur (2.5)
+
+Deux règles communes, pour qu'un message soit rangé de la même façon par GesEnt et par
+le compagnon IAMail. Le harnais **déplace** le message sur le serveur (IMAP `MOVE`, ou
+l'équivalent du client) ; il ne **supprime jamais** rien (sans `MOVE`, il ne range pas :
+pas de copie suivie d'un effacement). Le message reste dans l'application (cockpit,
+topo, tâche, échéance) : seul son dossier change dans la boîte.
+
+1. **Indésirables.** Jugement par l'IA (jamais les règles seules, jamais un bouchon) avec
+   `categorie` ∈ {`spam`, `hameconnage`}, message **non important** au pré-classement,
+   jamais corrigé par une personne, jamais déclaré « Pas un spam » → dossier des
+   indésirables de la boîte (attribut `\Junk`, sinon un nom usuel : Junk, Spam,
+   Courrier indésirable…), avec le mot-clé `$Junk` quand le serveur l'accepte.
+2. **Dossiers de rangement** (extension `rangement`). `rangement` ≠ `aucun`, code présent
+   dans la liste fournie pour CE message, `confiance` = `haute`, `categorie` ∉
+   {`spam`, `hameconnage`}, jamais refusé par une personne pour ce message → le dossier
+   configuré. Un code inconnu vaut `aucun`.
+
+Seulement pour les messages jugés à leur arrivée (pas un rattrapage d'historique ni un
+rejugement en masse). **Remettre en boîte de réception** (geste d'une personne) : le
+message revient dans le dossier relevé (`$NotJunk` pour un indésirable) et n'est plus
+jamais rangé d'office.
 
 ## Règles de maintenance
 
