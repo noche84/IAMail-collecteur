@@ -58,6 +58,10 @@ def main():
 
         cfg = tmp / "config.json"
         lancer(exe, "--config", str(cfg), "init", cwd=tmp)
+        # Collecteur IMAP + trousseau du système embarqués (1.31).
+        t = lancer(exe, "--config", str(cfg), "trousseau", cwd=tmp)
+        if "keyring.backends." not in t:
+            sys.exit("ÉCHEC : trousseau du système absent de l'exécutable")
         c = json.loads(cfg.read_text(encoding="utf-8"))
         c.update({"dossier_staging": str(tmp / "in"), "dossier_destination": str(tmp / "arch"),
                   "base_sqlite": str(tmp / "i.sqlite3"), "mes_adresses": ["moi@exemple.be"],

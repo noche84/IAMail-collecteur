@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Tests du compagnon 1.22 / moteur 2.4 (bibliothèque standard seule, aucun appel réseau :
 # l'IA est remplacée par un faux). Lancer :  python3 -I compagnon/tests/test_pertinence.py
+import email
+import email.utils
 import http.client
 import importlib.util
 import json
@@ -28,8 +30,12 @@ def _charger(nom, fichier):
 
 
 M = _charger("iamail_compagnon", "iamail_compagnon.py")
+sys.modules.setdefault("iamail_compagnon", M)
 O = _charger("collecteur_outlook", "collecteur_outlook.py")
 A = _charger("collecteur_applemail", "collecteur_applemail.py")
+sys.modules.setdefault("collecteur_applemail", A)
+I = _charger("collecteur_imap", "collecteur_imap.py")
+sys.modules["collecteur_imap"] = I
 AUJ = datetime.now().strftime("%Y-%m-%d")
 
 
@@ -1121,6 +1127,260 @@ class Indesirables(Base):
         self.assertIs(appels[0][0], A.JXA_SPAM)
         self.assertEqual(sorted(a["faire"] for a in appels[0][1]["actions"]), ["deplacer", "restaurer"])
         self.assertEqual((self.etat("d1@x"), self.etat("r1@x")), ("deplace", "a_restaurer"))
+
+
+def _brut(mid, sujet="Devis", de="Paul Client <paul@client.be>", a="liege@opc.be", jours=1):
+    d = email.utils.format_datetime(datetime.now(timezone.utc) - timedelta(days=jours))
+    return (f"From: {de}\r\nTo: {a}\r\nSubject: {sujet}\r\nDate: {d}\r\nMessage-ID: <{mid}>\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n\r\nPouvez-vous me rappeler ?\r\n").encode()
+
+
+class FauxImap:
+    """Serveur IMAP simulé (sous-ensemble utilisé par collecteur_imap)."""
+    capabilities = ("IMAP4REV1", "MOVE", "UIDPLUS")
+
+    def __init__(self, mots_cles=True):
+        self.boites = {"INBOX": {"uv": 7, "suivant": 1, "msgs": {}},
+                       "Junk": {"uv": 8, "suivant": 1, "msgs": {}},
+                       "Sent": {"uv": 9, "suivant": 1, "msgs": {}}}
+        self.cur, self.mots_cles, self.stores = "INBOX", mots_cles, []
+
+    def ajouter(self, boite, brut, flags=()):
+        b = self.boites[boite]
+        uid = b["suivant"]; b["suivant"] += 1
+        b["msgs"][uid] = {"brut": brut, "flags": set(flags)}
+        return uid
+
+    def list(self):
+        return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Junk) "/" "Junk"',
+                      b'(\\HasNoChildren \\Sent) "/" "Sent"']
+
+    def select(self, nom, readonly=False):
+        self.cur = nom.strip('"')
+        self.ro = readonly
+        return "OK", [b"1"]
+
+    def response(self, k):
+        if k == "UIDVALIDITY":
+            return k, [str(self.boites[self.cur]["uv"]).encode()]
+        if k == "UIDNEXT":
+            return k, [str(self.boites[self.cur]["suivant"]).encode()]
+        if k == "PERMANENTFLAGS":
+            return k, [b"(\\Seen \\Deleted \\*)" if self.mots_cles else b"(\\Seen \\Deleted)"]
+        return k, [None]
+
+    def _uids(self, lot):
+        return [int(x) for x in str(lot).split(",") if x]
+
+    def uid(self, cmd, *args):
+        b = self.boites[self.cur]
+        if cmd == "SEARCH":
+            crit = args[1:]
+            if crit[0] == "UID":
+                bas = int(crit[1].split(":")[0])
+                r = [u for u in b["msgs"] if u >= bas] or ([max(b["msgs"])] if b["msgs"] else [])
+            elif crit[0] == "SINCE":
+                seuil = datetime.strptime(crit[1], "%d-%b-%Y").replace(tzinfo=timezone.utc)
+                r = [u for u, m in b["msgs"].items()
+                     if email.utils.parsedate_to_datetime(email.message_from_bytes(m["brut"])["Date"]) >= seuil]
+            elif crit[0] == "HEADER":
+                r = [u for u, m in b["msgs"].items() if crit[2].strip('"').encode() in m["brut"]]
+            else:
+                r = list(b["msgs"])
+            return "OK", [" ".join(map(str, sorted(r))).encode()]
+        if cmd == "FETCH":
+            data = []
+            for u in self._uids(args[0]):
+                if u not in b["msgs"]:
+                    continue
+                m = b["msgs"][u]
+                fl = " ".join(sorted(m["flags"])).encode()
+                if "BODY" in args[1]:
+                    if "HEADER.FIELDS" in args[1]:
+                        corps = m["brut"].split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+                    else:
+                        corps = m["brut"]
+                    data += [(b"1 (UID %d FLAGS (%s) BODY[] {%d}" % (u, fl, len(corps)), corps), b")"]
+                else:
+                    data.append(b"1 (UID %d FLAGS (%s))" % (u, fl))
+            return "OK", data
+        if cmd == "STORE":
+            assert not self.ro, "STORE en lecture seule"
+            fl = set(args[2].strip("()").split())
+            if not self.mots_cles:
+                fl = {f for f in fl if f.startswith("\\")}
+            for u in self._uids(args[0]):
+                self.stores.append((u, args[1], tuple(sorted(fl))))
+                if args[1].startswith("+"):
+                    b["msgs"][u]["flags"] |= fl
+                else:
+                    b["msgs"][u]["flags"] -= fl
+            return "OK", []
+        if cmd == "MOVE":
+            assert not self.ro
+            for u in self._uids(args[0]):
+                m = b["msgs"].pop(u)
+                self.ajouter(args[1].strip('"'), m["brut"], m["flags"])
+            return "OK", []
+        raise AssertionError(cmd)
+
+    def status(self, boite, quoi):
+        return "OK", [b"INBOX (UIDNEXT %d MESSAGES %d)" % (self.boites["INBOX"]["suivant"],
+                                                         len(self.boites["INBOX"]["msgs"]))]
+
+    def logout(self):
+        pass
+
+
+class ImapDirect(Base):
+    """1.31 : boîtes IMAP relevées directement, plusieurs boîtes par poste."""
+
+    def setUp(self):
+        super().setUp()
+        self.srv = FauxImap()
+        garde = I.connecter
+        self.addCleanup(setattr, I, "connecter", garde)
+        I.connecter = lambda p: self.srv
+        I.ERREURS.clear()
+        os.environ["IAMAIL_IMAP_MDP_LIEGE_OPC_BE"] = "secret"
+        self.addCleanup(os.environ.pop, "IAMAIL_IMAP_MDP_LIEGE_OPC_BE", None)
+        brut = json.loads(self.cfg_path.read_text())
+        brut["utilisateur"] = {"nom": "Marie Dupont", "fonction": "Gestionnaire", "profil": "Dossiers OPC."}
+        brut["sources"] = [{"id": "liege@opc.be", "type": "imap", "nom": "OPC Liège",
+                            "adresses": ["liege@opc.be"], "partagee": True,
+                            "description": "Boîte générale : certificats, questions des employeurs.",
+                            "imap": {"serveur": "mail.infomaniak.com", "adresse": "liege@opc.be"}}]
+        self.cfg_path.write_text(json.dumps(brut))
+        self.cfg = M.charger_config(self.cfg_path)
+        self.src = M.sources_config(self.cfg)[0]
+
+    def importer(self):
+        M.cmd_import(types.SimpleNamespace(config=str(self.cfg_path), mbox=None, limite=None))
+
+    def col(self, mid, c):
+        return self.cx.execute(f"SELECT {c} FROM messages WHERE message_id=?", (mid,)).fetchone()[0]
+
+    def test_releve_incrementale_et_boite(self):
+        self.srv.ajouter("INBOX", _brut("a1@x"))
+        self.srv.ajouter("INBOX", _brut("a2@x"), {"\\Seen"})
+        self.srv.ajouter("INBOX", _brut("vieux@x", jours=200))
+        self.srv.ajouter("Sent", _brut("r1@x", de="liege@opc.be", a="paul@client.be"))
+        self.importer()
+        ids = {r[0] for r in self.cx.execute("SELECT message_id FROM messages")} - {"s1"}
+        self.assertEqual(ids, {"a1@x", "a2@x"})                 # fenêtre de 60 jours
+        self.assertEqual((self.col("a1@x", "boite"), self.col("a1@x", "non_lu"), self.col("a2@x", "non_lu")),
+                         ("liege@opc.be", 1, 0))
+        self.assertEqual(self.col("a1@x", "source_ref"), "liege@opc.be|INBOX|7|1")
+        self.assertTrue(all(not s[1] for s in []))
+        self.srv.ajouter("INBOX", _brut("a3@x"))
+        lus = []
+        garde = self.srv.uid
+        self.srv.uid = lambda cmd, *a: (lus.append((cmd, a)), garde(cmd, *a))[1]
+        self.importer()
+        fetch = [a[0] for c, a in lus if c == "FETCH" and "BODY.PEEK[]" in a[1]]
+        self.assertEqual(fetch, ["4"])                        # seul le nouveau est lu
+        self.assertEqual(self.col("a3@x", "boite"), "liege@opc.be")
+        self.assertEqual(I.uidnext(self.src), 5)
+
+    def test_traite_partage_spam_et_retour(self):
+        for mid in ("t1@x", "t2@x", "t3@x", "t4@x", "pub@x"):
+            self.srv.ajouter("INBOX", _brut(mid))
+        self.importer()
+        self.cx.execute("UPDATE messages SET etat='traite' WHERE message_id='t1@x'")
+        self.cx.execute("UPDATE messages SET spam='a_deplacer' WHERE message_id='pub@x'")
+        self.cx.commit()
+        self.srv.boites["INBOX"]["msgs"][2]["flags"] |= {"TraiteIAMail", "TraitePar_Luc"}   # collègue
+        del self.srv.boites["INBOX"]["msgs"][3]                                             # déplacé ailleurs
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        inbox = self.srv.boites["INBOX"]["msgs"]
+        self.assertTrue({"\\Seen", "TraiteIAMail", "TraitePar_MarieDupont"} <= inbox[1]["flags"])
+        self.assertEqual((self.col("t2@x", "etat"), self.col("t2@x", "traite_par")), ("traite", "Luc"))
+        self.assertEqual(self.col("t3@x", "etat"), "traite")
+        self.assertIsNone(self.col("t4@x", "etat"))
+        self.assertNotIn(5, inbox)
+        junk = self.srv.boites["Junk"]["msgs"]
+        self.assertEqual(len(junk), 1)
+        self.assertIn("$Junk", next(iter(junk.values()))["flags"])
+        self.assertEqual(self.col("pub@x", "spam"), "deplace")
+        # « Pas un spam » : retour en boîte de réception, nouvelle référence.
+        M.marquer_spam(self.cx, "pub@x", False)
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        self.assertEqual(len(junk), 0)
+        self.assertEqual((self.col("pub@x", "spam"), self.col("pub@x", "source_ref")),
+                         ("refuse", "liege@opc.be|INBOX|7|6"))
+        self.assertIn("$NotJunk", inbox[6]["flags"])
+        # Quelqu'un retire l'étiquette ailleurs → le mail revient au cockpit.
+        inbox[1]["flags"] -= {"TraiteIAMail"}
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        self.assertIsNone(self.col("t1@x", "etat"))
+        self.assertTrue(all(m["brut"] for m in inbox.values()))  # rien n'est jamais supprimé
+
+    def test_lecture_seule_et_serveur_sans_mots_cles(self):
+        self.srv.ajouter("INBOX", _brut("t1@x"))
+        self.importer()
+        self.cx.execute("UPDATE messages SET etat='traite'"); self.cx.commit()
+        self.assertIsNone(I.appliquer_retour(dict(self.src, ecriture=False), self.cx, M, self.cfg))
+        self.assertEqual(self.srv.stores, [])
+        self.srv.mots_cles = False
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)
+        self.assertEqual(self.srv.boites["INBOX"]["msgs"][1]["flags"], {"\\Seen"})
+        self.assertEqual(self.col("t1@x", "tb_sync"), "traite")
+        I.appliquer_retour(self.src, self.cx, M, self.cfg)        # pas de réouverture
+        self.assertEqual(self.col("t1@x", "etat"), "traite")
+
+    def test_contexte_de_boite_et_adresses(self):
+        self.assertIn("liege@opc.be", M.mes_adresses(self.cfg))
+        txt = M._utilisateur_txt(self.cfg, "liege@opc.be")
+        self.assertTrue(txt.startswith("Marie Dupont, Gestionnaire. Dossiers OPC."))
+        self.assertIn("OPC Liège (liege@opc.be) — Boîte générale : certificats", txt)
+        self.assertIn("Boîte partagée avec des collègues.", txt)
+        self.assertEqual(M._utilisateur_txt(self.cfg), "Marie Dupont, Gestionnaire. Dossiers OPC.")
+
+    def test_ancienne_config_et_reglages_boites(self):
+        ancien = {"collecteur": "outlook"}
+        self.assertEqual([(s_["id"], s_["type"]) for s_ in M.sources_config(ancien)],
+                         [("principale", "outlook")])
+        enreg = []
+        garde = I.enregistrer_mot_de_passe
+        self.addCleanup(setattr, I, "enregistrer_mot_de_passe", garde)
+        I.enregistrer_mot_de_passe = lambda p, m: enreg.append((p["identifiant"], m))
+        r, code = M.action_boites(self.cfg, {"action": "enregistrer", "mot_de_passe": "pw",
+                                             "source": {"adresse": "Namur@OPC.be", "nom": "OPC Namur",
+                                                        "fournisseur": "infomaniak", "partagee": True}})
+        self.assertEqual((code, r["ok"]), (200, True), r)
+        self.assertEqual(enreg, [("namur@opc.be", "pw")])
+        disque = json.loads(self.cfg_path.read_text())
+        self.assertEqual([s_["id"] for s_ in disque["sources"]], ["liege@opc.be", "namur@opc.be"])
+        self.assertNotIn("pw", self.cfg_path.read_text())                  # jamais dans la config
+        r, _ = M.action_boites(self.cfg, {"action": "tester", "source": {"adresse": "x@y.be",
+                                                                         "fournisseur": "autre", "serveur": "outlook.office365.com"},
+                                          "mot_de_passe": "pw"})
+        self.assertIn("Microsoft 365", r["erreur"])
+        self.assertEqual(M.action_boites(self.cfg, {"action": "retirer", "id": "namur@opc.be"})[1], 200)
+        self.assertEqual(len(json.loads(self.cfg_path.read_text())["sources"]), 1)
+
+    def test_cockpit_filtre_par_boite(self):
+        self.srv.ajouter("INBOX", _brut("a1@x"))
+        self.importer()
+        self.ins("autre@x"); self.cx.execute("UPDATE messages SET boite='perso' WHERE message_id='autre@x'")
+        self.cx.execute("UPDATE messages SET categorie='autre', urgence='normale', pour_moi=1 WHERE message_id='a1@x'")
+        self.cx.commit()
+        ids = lambda b: {y["id"] for x in M.cockpit_liste(self.cfg["base_sqlite"], boite=b) for y in x["items"]}
+        self.assertEqual(ids("liege@opc.be"), {"a1@x"})
+        self.assertIn("autre@x", ids(None))
+
+
+class PageCockpit(unittest.TestCase):
+    def test_javascript_valide(self):
+        import re as _re, shutil as _sh, subprocess as _sp
+        if not _sh.which("node"):
+            self.skipTest("node absent")
+        js = "\n".join(_re.findall(r"<script>(.*?)</script>", M.PAGE_COCKPIT, _re.S))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
+            f.write(js)
+        self.addCleanup(os.unlink, f.name)
+        r = _sp.run(["node", "--check", f.name], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 SOURCE_MAC = ("From: Paul Client <paul@client.be>\r\nTo: moi@ccl.be\r\n"
