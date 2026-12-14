@@ -147,7 +147,8 @@
     "_fil_fenetre_regle": "Mémoire de fil (ligne MÉMOIRE de l'entrée IA) : seuls comptent les AUTRES messages du fil (jamais celui que l'on juge) reçus depuis moins de fil_fenetre_jours. Un autre message est « chaud » s'il est important OU si son urgence retenue (IA, sinon règles) est critique ou haute.",
     "exemples_max": 3,
     "topo_fenetre_jours": 14,
-    "topo_elements_max": 40,
+    "topo_messages_par_appel": 60,
+    "_topo_regle": "Topo (2.6) : AUCUN plafond — chaque message de la matière est envoyé à l'IA. Plus de topo_messages_par_appel messages → plusieurs appels (« PARTIE k SUR n »), dans l'ordre, chacun avec au plus ce nombre de messages, la numérotation continuant d'une partie à l'autre ; textes complets mis bout à bout, résumé court de la partie 1. Tout numéro absent de « cites » est ajouté par le harnais en fin de partie (« Et aussi : … », phrases du gabarit). Le gabarit local cite lui aussi tous les sujets (jamais « et N autres »).",
     "rangements_max": 20,
     "rangement_description_max": 200,
     "_rangements_regle": "Variable 'rangements' (2.5) : une ligne « - {code} : {description} » par dossier, dans l'ordre de la configuration, au plus rangements_max. code = chemin du dossier en minuscules, accents retirés (NFD puis retrait des marques combinantes), toute suite de caractères hors [a-z0-9] → « _ », « _ » de début et de fin retirés, coupé à 40 caractères puis « _ » final retiré ; vide → « dossier » ; code déjà pris → suffixe _2, _3… (sur 40 caractères au plus). description = espaces compactées, coupée à rangement_description_max caractères, espaces et points finaux retirés. Une entrée sans description ou sans dossier est ignorée (et ne compte pas dans le maximum). Vecteurs : tests/entree/rangements.json."

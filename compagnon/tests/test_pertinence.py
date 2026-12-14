@@ -8,6 +8,7 @@ import importlib.util
 import json
 import mailbox
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -523,6 +524,107 @@ class Topo(Base):
         M.appeler_mistral = casse
         self.cx.execute("DELETE FROM topo_cache"); self.cx.commit()
         self.assertEqual(M.construire_script_topo(self.cfg)[2], "gabarit")
+
+
+class TopoCuisinier(Base):
+    """Moteur 2.6 — règle du cuisinier : rien ne se perd ; un topo par boîte (1.33)."""
+
+    def remplir(self, n, boite=None, prefixe="m", sujets=None):
+        for i in range(n):
+            mid = f"{prefixe}{i}"
+            self.ins(mid, de=f"Client {prefixe}{i} <c{prefixe}{i}@x.be>",
+                     sujet=(sujets[i] if sujets else f"Sujet {prefixe}{i}"), jours=0)
+            self.juge(mid, urgence="haute", ia_tache=f"Tâche {prefixe}{i}", ia_resume=f"Résumé {prefixe}{i}")
+            if boite:
+                self.cx.execute("UPDATE messages SET boite=? WHERE message_id=?", (boite, mid))
+        self.cx.commit()
+
+    def test_aucun_plafond_parties_et_numerotation(self):
+        self.remplir(70)
+        appels = []
+
+        def ia(cfg_ia, sysm, ent, **k):
+            appels.append(ent)
+            nums = [int(x) for x in re.findall(r"^(\d+)\. De :", ent, re.M)]
+            return json.dumps({"court": "Bonjour. Soixante-dix demandes à traiter aujourd'hui." if len(appels) == 1 else "",
+                               "complet": ("Bonjour. " if len(appels) == 1 else "") + "Messages " + ", ".join(map(str, nums)) + " : demandes de clients à traiter aujourd'hui.",
+                               "cites": nums})
+        M.appeler_mistral = ia
+        court, complet, source = M.construire_script_topo(self.cfg)
+        self.assertEqual(source, "ia")
+        self.assertEqual(len(appels), 2)
+        self.assertIn("PARTIE 1 SUR 2", appels[0]); self.assertIn("PARTIE 2 SUR 2", appels[1])
+        self.assertIn("\n61. De : ", appels[1])
+        self.assertIn("70 message(s) en tout dans ce topo", appels[1])
+        self.assertIn("Messages 1, 2", complet); self.assertIn("61, 62", complet)
+        self.assertNotIn("Et aussi", complet)
+
+    def test_message_oublie_ajoute(self):
+        self.remplir(2, sujets=["Devis toiture", "Croque-monsieur"])
+        M.appeler_mistral = lambda c, s_, e, **k: json.dumps({
+            "court": "Bonjour. Deux demandes ce matin.", "complet": "Bonjour. Le client demande un devis de toiture. Bonne journée.",
+            "cites": [1]})
+        court, complet, source = M.construire_script_topo(self.cfg)
+        self.assertEqual(source, "ia")
+        self.assertIn("Et aussi :", complet)
+        t = M.elements_topo(self.cx, self.cfg)
+        oublie = t["elements"][1]
+        self.assertIn(oublie["tache"].rstrip("."), complet)
+
+    def test_gabarit_cite_tout_et_le_court_nomme_toutes_les_urgences(self):
+        sujets = ["Toiture", "Chaudière", "Gouttière", "Facture", "Livraison", "Planning",
+                  "Wifi", "Certificat", "Réunion", "Badge", "Clés", "Parking"]
+        self.remplir(12, sujets=sujets)
+        court, complet = M.script_topo_gabarit(M.elements_topo(self.cx, self.cfg))
+        for i in range(12):
+            self.assertIn(f"Tâche m{i}", complet)
+            self.assertIn(f"Tâche m{i}", court)
+        self.assertNotIn("autre sujet", complet)
+
+    def test_par_boite_urgences_et_api(self):
+        brut = json.loads(self.cfg_path.read_text())
+        brut["sources"] = [{"id": "liege", "type": "imap", "nom": "OPC Liège", "adresses": ["liege@opc.be"]},
+                           {"id": "namur", "type": "imap", "nom": "OPC Namur", "adresses": ["namur@opc.be"]}]
+        self.cfg_path.write_text(json.dumps(brut))
+        self.cfg = M.charger_config(self.cfg_path)
+        self.remplir(3, boite="liege", prefixe="l")
+        self.remplir(2, boite="namur", prefixe="n")
+        self.ins("calme", jours=0); self.juge("calme", urgence="normale")
+        self.cx.execute("UPDATE messages SET boite='namur' WHERE message_id='calme'"); self.cx.commit()
+
+        t_l = M.elements_topo(self.cx, self.cfg, boite="liege")
+        self.assertEqual({e["id"] for e in t_l["elements"]}, {"l0", "l1", "l2"})
+        self.assertFalse(t_l["plusieurs_boites"])
+        t_u = M.elements_topo(self.cx, self.cfg, urgences=True)
+        self.assertEqual({e["id"] for e in t_u["elements"]}, {"l0", "l1", "l2", "n0", "n1"})   # pas « calme »
+        self.assertTrue(t_u["plusieurs_boites"])
+        self.assertIn("   Boîte : OPC Namur", M.entree_topo_ia(t_u))
+        court, complet = M.script_topo_gabarit(t_u)
+        self.assertTrue(court.startswith("Bonjour. Les urgences de toutes vos boîtes."))
+
+        # API : chaque boîte à son tour, un audio par boîte
+        gardes = (M.generer_audio,)
+        self.addCleanup(setattr, M, "generer_audio", gardes[0])
+        M.generer_audio = lambda texte, cfg, sortie: (sortie, None)
+        srv = M.http.server.HTTPServer(("127.0.0.1", 0), M.faire_cockpit_handler(self.cfg))
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
+
+        def post(corps):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            c.request("POST", "/api/topo-audio", body=json.dumps(corps).encode(),
+                      headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"})
+            return json.loads(c.getresponse().read())
+        r = post({"mode": "toutes", "sans_ia": True})
+        self.assertEqual([ch["nom"] for ch in r["chapitres"]], ["OPC Liège", "OPC Namur"])
+        self.assertIn("Client l0", r["chapitres"][0]["complet"]); self.assertNotIn("Client n0", r["chapitres"][0]["complet"])
+        self.assertTrue(r["chapitres"][1]["complet"].startswith("Bonjour. Boîte OPC Namur."))
+        self.assertTrue(r["chapitres"][0]["url"].startswith("/audio?f=liege"))
+        r = post({"mode": "boite", "boite": "namur", "sans_ia": True})
+        self.assertEqual(len(r["chapitres"]), 1)
+        r = post({"mode": "urgences", "sans_ia": True})
+        self.assertEqual(r["chapitres"][0]["nom"], "Urgences de toutes les boîtes")
 
 
 class Serveur(Base):
