@@ -156,9 +156,12 @@ DATE DU JOUR : lundi 16 novembre 2026 (2026-11-16)
 - aujourd'hui à 14:30 — {tâche ou résumé} — lieu : {lieu} — annoncé par {nom}
 (ou « (aucun) »)
 
+PARTIE 2 SUR 3                       (2.6 ; seulement s'il y a plusieurs parties)
+
 MESSAGES À TRAITER, du plus pressant au moins pressant :
 [MAINTENANT]
 1. De : {nom} — reçu {ce matin|hier|…} — urgence {code} — {adressé à la personne|en copie|diffusion}
+   Boîte : {nom de la boîte}   (2.6 ; seulement si le topo couvre plusieurs boîtes)
    Objet : …
    Tâche : …            (lignes omises si vides)
    Résumé : …
@@ -174,15 +177,25 @@ CHIFFRES : …
 
 - Matière : messages **non traités**, hors suspects et hors masse non importante,
   reçus depuis `topo_fenetre_jours` (ou dont l'échéance n'est pas dépassée de plus
-  de 7 jours) ; `topo_elements_max` au plus. La **case est recalculée à la date du
-  jour** (`regles.topo`), jamais relue telle que stockée le jour du jugement.
+  de 7 jours). **Aucun plafond (2.6, « règle du cuisinier »)** : tout message de la
+  matière est annoncé. Au-delà de `topo_messages_par_appel` (60) messages, plusieurs
+  appels (`PARTIE k SUR n`), la numérotation continue d'une partie à l'autre ; les
+  textes complets sont mis bout à bout, le résumé court est celui de la partie 1. La
+  **case est recalculée à la date du jour** (`regles.topo`), jamais relue telle que
+  stockée le jour du jugement.
 - Ordre : case, puis urgence (critique d'abord), puis « à moi », puis échéance, puis
   le plus récent. Le harnais ne relève pas l'urgence d'une réponse attendue (décision
   du 17/11 : l'urgence se juge sur le contenu) ; c'est `topo.txt` qui la fait annoncer
   en tête.
-- Réponse : `{"court": "...", "complet": "..."}`. Le harnais retire liens, adresses
-  et symboles, vérifie les longueurs, et **retombe sur un gabarit local** (mêmes
-  éléments, même ordre) en cas de panne, de réponse inutilisable ou sans IA.
+- Réponse : `{"court": "...", "complet": "...", "cites": [numéros]}` (2.6). Le harnais
+  retire liens, adresses et symboles, vérifie les longueurs (`court` ≤ 1200 caractères,
+  vide permis pour une partie k > 1 ; `complet` ≥ 40 et ≤ 200 caractères par message de
+  la partie, 6000 au moins), **ajoute en fin de partie** (« Et aussi : … », phrases du
+  gabarit) tout message dont le numéro manque dans `cites`, et **retombe sur un gabarit
+  local** (mêmes éléments, même ordre, **tous** les sujets) en cas de panne, de réponse
+  inutilisable ou sans IA.
+- Un topo par boîte, ou plusieurs boîtes ensemble (ligne `Boîte :` par message) : choix
+  du harnais ; la règle d'exhaustivité vaut pour chacun.
 - Seuls des résumés déjà produits par le tri partent chez le fournisseur IA ; la
   synthèse vocale reste locale.
 

@@ -1,7 +1,7 @@
 {
   "_commentaire": "Identité versionnée du moteur de tri partagé. Lu par chaque harnais (GesEnt PHP, compagnon Python). La version est inscrite dans chaque jugement et transmise à chaque ingestion (table moteur_versions côté GesEnt). Indépendante de la version d'un harnais. Toute modification d'un fichier listé → incrémenter 'version' et recalculer 'sha256' (README.md).",
   "nom": "moteur-tri-iaemail",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "date": "2026-12-14",
   "depot_reference": "noche84/gesent — resources/moteur/",
   "fichiers": [
@@ -20,12 +20,12 @@
   "sha256": {
     "prompt.txt": "652e1bcc508786e30923ee7869481c9a8f0c6dc4e874faf68c3ec857f3fbfbc8",
     "entree.txt": "0b5e9bce585e956b2989754e3eee8e2f327f842cec06623bb8b92c984e23c00c",
-    "regles.json": "4cb88cec964101c1d300e0c5816b90603ef5515c2563c5091183a154198b4d1d",
+    "regles.json": "386397d4d702b220acfc26fd7dbc3c26f933ac933fa060ce1a343600a2756b9b",
     "taxonomie.json": "39ecd380f7f6ca36bf8b20d8e02e8a6c067c89cda32e548d3725083fefa9855b",
     "sortie.schema.json": "468396b03b48215ddcfbb0b453eb89b79eddb5217b3e0b333edca74cb73b20d0",
     "extensions/action.json": "b9b297370bc5c3742a797bc492f62226f7f1bb682359cff96ef137cbc6b7db99",
     "extensions/chantier.json": "242d51776b342b82a99d6fb1a7839b7f2353032aaebc49a3b9688ae153a9689b",
-    "topo.txt": "46a16fea7aeba5d099b442279255b34dd9107bea0d51e8e3dbc0f48a4409e624",
+    "topo.txt": "f4964f6eb3f211f90820ebad62949e23b82b8490ed337a7fec2d2f9ccd985b1f",
     "extensions/evenement.json": "7b3f043bac74cbe714bce8d6ecd9d9becd553902eba618eb0127fc32ae354b36",
     "extensions/portee.json": "b78418fac1b9472d1d5ef9bd45aff7eb66ff298684b42e5b3c4d76524a1349c7",
     "extensions/rangement.json": "50f254d89dac07f17158c7c561cfa6a0d2a2e7a9a3a1b0216367cb8d1c4c3dd8"
@@ -113,6 +113,12 @@
       "Extension 'rangement' : activée message par message, quand la boîte du message a des dossiers de rangement (description en langage naturel + chemin du dossier) ; sortie 'rangement' = code ou 'aucun', code inconnu = 'aucun'.",
       "entree.txt : nouvelle variable facultative 'rangements' (bloc DOSSIERS DE RANGEMENT après la jurisprudence) ; règle de rendu regles.json → parametres._rangements_regle ; vecteurs tests/entree/rangements.json. Vide → entrée identique à la 2.4.",
       "Rangement sur le serveur (README) : indésirables (spam/hameconnage jugé par l'IA, non important, ni corrigé ni refusé) → dossier Indésirables ; dossier de rangement si code connu ET confiance haute ; MOVE seulement, jamais de suppression ; « Remettre en boîte de réception » = retour + plus jamais rangé d'office. Messages jugés à l'arrivée seulement."
+    ],
+    "2.6.0": [
+      "Topo, règle du cuisinier : aucun plafond (topo_elements_max retiré) ; tout message de la matière est envoyé à l'IA ; au-delà de topo_messages_par_appel (60), plusieurs appels « PARTIE k SUR n », numérotation continue, textes mis bout à bout, résumé court de la partie 1 (README).",
+      "topo.txt : sortie + 'cites' (numéros annoncés) ; le harnais ajoute en fin de partie (« Et aussi : … », gabarit) tout numéro manquant ; longueur de 'complet' ≤ max(6000, 200 × messages de la partie).",
+      "Gabarit local : tous les sujets, plus jamais « et N autres sujets, à voir… ».",
+      "Ligne facultative « Boîte : … » par message quand un topo couvre plusieurs boîtes."
     ]
   },
   "topo": "topo.txt"

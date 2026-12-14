@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NOM = "iamail-compagnon"
-VERSION = "1.32.0"
+VERSION = "1.33.0"
 
 CONFIG_DEFAUT = {
     "dossier_staging": "",
@@ -1749,6 +1749,7 @@ def cmd_suggerer_adresses(args):
 # ----------------------------------------------------------------------------
 import urllib.request
 import urllib.error
+from urllib.parse import quote
 
 
 def _moteur_dir(cfg):
@@ -3836,7 +3837,7 @@ def enregistrer_relie(cfg, corps):
 
 def faire_cockpit_handler(cfg):
     db = cfg["base_sqlite"]
-    etat_audio = {"chemin": None}
+    etat_audio = {"fichiers": {}}          # clé → chemin du dernier audio de cette clé
     etat_rejuge = {"en_cours": False, "fait": 0, "total": 0, "debut": None, "fin": None,
                    "bilan": None, "erreur": None}
     etat_relie = lire_relie(cfg)
@@ -3911,7 +3912,7 @@ def faire_cockpit_handler(cfg):
             return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
 
         def do_GET(self):
-            from urllib.parse import urlparse, parse_qs
+            from urllib.parse import urlparse, parse_qs, quote
             u = urlparse(self.path)
             if not self._autorise():
                 return self._refuse()
@@ -3960,7 +3961,8 @@ def faire_cockpit_handler(cfg):
                             "a_rejuger": bool(cfg.get("profil_a_rejuger")),
                             "relie": etat_relie})
             elif u.path == "/audio":
-                ch = etat_audio["chemin"]
+                cle_a = (parse_qs(u.query).get("f", ["tout"])[0] or "tout")
+                ch = etat_audio["fichiers"].get(cle_a)
                 if ch and Path(ch).exists():
                     data = Path(ch).read_bytes()
                     self.send_response(200)
@@ -4032,21 +4034,44 @@ def faire_cockpit_handler(cfg):
                                    "message": "Ce poste est relié à GesEnt : agissez dans GesEnt."}, 409)
             if self.path == "/api/topo-audio":
                 # POST (et non GET) : la génération peut appeler l'IA, donc coûter.
-                try:
-                    court, complet, source = construire_script_topo(
-                        cfg, utiliser_ia=not c.get("sans_ia"))
-                except Exception as e:
-                    print(f"[{NOM}] topo : {e}", file=sys.stderr)
-                    return self._json({"ok": False, "erreur": "topo", "message":
-                                       "Le topo n'a pas pu être préparé (" + str(e) + "). "
-                                       "Réessaie dans un instant."}, 500)
-                sortie = str(Path(cfg.get("dossier_destination") or ".") / "topo.wav")
-                chemin, err = generer_audio(complet, cfg, sortie)
-                etat_audio["chemin"] = chemin
-                self._json({"ok": bool(chemin), "court": court, "complet": complet,
-                            "source": source,
-                            "url": ("/audio?t=" + str(int(time.time()))) if chemin else None,
-                            "erreur": err})
+                # 1.33 : mode « boite » (une boîte), « toutes » (chaque boîte à son tour, un
+                # audio par boîte), « urgences » (MAINTENANT de toutes les boîtes) ; sans
+                # mode : tout le poste en un seul topo.
+                mode = str(c.get("mode") or "")
+                sources_t = sources_config(cfg)
+                if mode == "toutes":
+                    plan = [(s_["id"], s_["nom"] or s_["id"], {"boite": s_["id"]}) for s_ in sources_t]
+                elif mode == "boite" and source_par_id(cfg, c.get("boite")):
+                    s_ = source_par_id(cfg, c.get("boite"))
+                    plan = [(s_["id"], s_["nom"] or s_["id"], {"boite": s_["id"]})]
+                elif mode == "urgences":
+                    plan = [("urgences", "Urgences de toutes les boîtes", {"urgences": True})]
+                else:
+                    plan = [("tout", "", {})]
+                chapitres = []
+                for i, (cle_a, nom_a, opts) in enumerate(plan):
+                    try:
+                        court, complet, source = construire_script_topo(
+                            cfg, utiliser_ia=not c.get("sans_ia"), **opts)
+                    except Exception as e:
+                        print(f"[{NOM}] topo : {e}", file=sys.stderr)
+                        return self._json({"ok": False, "erreur": "topo", "message":
+                                           "Le topo n'a pas pu être préparé (" + str(e) + "). "
+                                           "Réessaie dans un instant."}, 500)
+                    fichier = re.sub(r"[^a-z0-9]+", "-", cle_a.lower()).strip("-") or "tout"
+                    sortie = str(Path(cfg.get("dossier_destination") or ".") / f"topo-{fichier}.wav")
+                    chemin, err = generer_audio(complet, cfg, sortie)
+                    etat_audio["fichiers"][cle_a] = chemin
+                    chapitres.append({
+                        "cle": cle_a, "nom": nom_a, "court": court, "complet": complet,
+                        "source": source, "erreur": err,
+                        "url": (f"/audio?f={quote(cle_a)}&t={int(time.time())}") if chemin else None})
+                premier = chapitres[0]
+                self._json({"ok": any(ch["url"] for ch in chapitres), "chapitres": chapitres,
+                            "court": premier["court"] if len(chapitres) == 1 else
+                            " ".join(f"{ch['nom']} : {ch['court']}" for ch in chapitres),
+                            "complet": premier["complet"], "source": premier["source"],
+                            "url": premier["url"], "erreur": premier["erreur"]})
             elif self.path == "/api/preciser":
                 # Réponse à la question de l'IA : gardée, servie en exemple, et le message
                 # est rejugé avec elle (un seul appel IA) — sauf jugement corrigé à la main.
@@ -4315,6 +4340,7 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
   <h1>🛩️ IAMail</h1>
   <div class="seg"><button id="v-atraiter" class="on">À traiter</button><button id="v-reporte">Reportés</button><button id="v-masse" title="Newsletters et courrier de masse non important : rangés par les règles, jamais envoyés à l'IA">Masse</button></div>
   <button id="audio" class="pri">🔊 Topo audio</button>
+  <select id="topo-mode" class="ctl" style="display:none" title="Quel topo écouter"></select>
   <span id="compte" class="badge"></span>
   <label class="ctl" id="l-nonlus"><input type="checkbox" id="nonlus"> non-lus seulement</label>
   <label class="ctl spacer">Retour d'absence depuis <input type="date" id="depuis"></label>
@@ -4378,24 +4404,52 @@ body.relie .btns button:not([data-a="ouvrir"]),body.relie .prec,body.relie #regl
 </dialog>
 <div id="barreaudio" style="display:none;max-width:840px;margin:10px auto 0;padding:0 16px">
   <div style="background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px">
+    <div id="chapitre" style="display:none;font-size:14px;font-weight:600;margin-bottom:4px">
+      <button id="ch-prec" class="mini" title="Boîte précédente">⏮</button>
+      <span id="ch-nom"></span>
+      <button id="ch-suiv" class="mini" title="Boîte suivante">⏭</button></div>
     <div id="audiotexte" style="font-size:13px;color:var(--mut);margin-bottom:6px"></div>
     <audio id="lecteur" controls style="width:100%"></audio>
     <details><summary style="font-size:13px;color:var(--mut);cursor:pointer">Lire le topo complet <span id="toposource" class="badge"></span></summary><div id="topotexte"></div></details></div></div>
 <main id="main"></main>
 <script>
 const api=(p,b)=>fetch(p,{method:b?'POST':'GET',headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined}).then(r=>r.json());
+// Topo audio (1.33) : tout le poste, une boîte, chaque boîte à son tour, ou les urgences
+// de toutes les boîtes. Chaque boîte a son audio ; on enchaîne d'une boîte à la suivante.
+let chapitres=[],chapIdx=0;
+function jouerChapitre(i,auto){if(!chapitres.length)return;chapIdx=Math.max(0,Math.min(i,chapitres.length-1));
+  const ch=chapitres[chapIdx],plusieurs=chapitres.length>1;
+  document.getElementById('chapitre').style.display=(plusieurs||ch.nom)?'':'none';
+  document.getElementById('ch-prec').style.display=document.getElementById('ch-suiv').style.display=plusieurs?'':'none';
+  document.getElementById('ch-nom').textContent=(ch.nom||'')+(plusieurs?' ('+(chapIdx+1)+' / '+chapitres.length+')':'');
+  document.getElementById('audiotexte').textContent=ch.court||'';
+  const l=document.getElementById('lecteur');
+  if(ch.url){l.src=ch.url;if(auto)l.play().catch(()=>{});}else{l.removeAttribute('src');}}
+document.getElementById('ch-prec').onclick=()=>jouerChapitre(chapIdx-1,true);
+document.getElementById('ch-suiv').onclick=()=>jouerChapitre(chapIdx+1,true);
+document.getElementById('lecteur').addEventListener('ended',()=>{if(chapIdx<chapitres.length-1)jouerChapitre(chapIdx+1,true);});
 document.getElementById('audio').onclick=async()=>{
   const b=document.getElementById('audio');b.textContent='⏳ génération…';b.disabled=true;
-  try{const r=await api('/api/topo-audio',{});
+  const v=document.getElementById('topo-mode').value||'';
+  const corps=v.startsWith('boite:')?{mode:'boite',boite:v.slice(6)}:(v?{mode:v}:{});
+  try{const r=await api('/api/topo-audio',corps);
     if(r.erreur==='topo'){alert(r.message);return;}
-    document.getElementById('audiotexte').textContent=r.court||'';
-    document.getElementById('topotexte').textContent=r.complet||'';
-    document.getElementById('toposource').textContent=r.source==='ia'?"rédigé par l'IA":'gabarit local (IA indisponible)';
+    chapitres=r.chapitres||[{nom:'',court:r.court,complet:r.complet,url:r.url,source:r.source}];
+    document.getElementById('topotexte').innerHTML=chapitres.map(ch=>(ch.nom?'<h3 style="margin:10px 0 4px">'+esc(ch.nom)+'</h3>':'')+'<div style="white-space:pre-wrap">'+esc(ch.complet||'')+'</div>').join('');
+    const ia=chapitres.every(ch=>ch.source==='ia');
+    document.getElementById('toposource').textContent=ia?"rédigé par l'IA":(chapitres.some(ch=>ch.source==='ia')?"en partie par l'IA, en partie par gabarit local":'gabarit local (IA indisponible)');
     document.getElementById('barreaudio').style.display='';
-    if(r.ok&&r.url){const l=document.getElementById('lecteur');l.src=r.url;l.play().catch(()=>{});}
-    else{alert('Pas de voix : '+(r.erreur||'')+"\\nLe texte du topo reste lisible.");}
+    jouerChapitre(0,true);
+    if(!chapitres.some(ch=>ch.url))alert('Pas de voix : '+((chapitres[0]||{}).erreur||'')+"\\nLe texte du topo reste lisible.");
   }catch(e){alert('Erreur: '+e);} finally{b.textContent='🔊 Topo audio';b.disabled=false;}
 };
+function majModesTopo(){const sel=document.getElementById('topo-mode');
+  if(!boites.plusieurs){sel.style.display='none';sel.innerHTML='';return;}
+  const avant=sel.value;
+  sel.innerHTML='<option value="toutes">Toutes les boîtes, l’une après l’autre</option>'
+    +'<option value="urgences">Urgences de toutes les boîtes</option>'
+    +'<optgroup label="Une seule boîte">'+boites.sources.map(b=>'<option value="boite:'+esc(b.id)+'">'+esc(b.nom||b.id)+'</option>').join('')+'</optgroup>';
+  sel.style.display='';if(avant)sel.value=avant;}
 const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 let state={vue:'atraiter',nonlus:false,depuis:'',boite:''},total=0;
 let boites={sources:[],prereglages:{},plusieurs:false};
@@ -4623,7 +4677,7 @@ $('reglages').onclick=()=>ouvrirReglages();
 async function chargerBoites(){try{boites=await api('/api/boites');}catch(e){return;}
   const f=$('f-boite');f.style.display=boites.plusieurs?'':'none';
   f.innerHTML='<option value="">Toutes les boîtes</option>'+boites.sources.map(b=>`<option value="${esc(b.id)}">${esc(b.nom||b.id)}</option>`).join('');
-  f.value=state.boite;
+  f.value=state.boite;majModesTopo();
   const typ={imap:'IMAP',outlook:'Outlook',thunderbird:'Thunderbird',applemail:'Mail'};
   $('r-boites').innerHTML=boites.sources.map(b=>`<div>• <b>${esc(b.nom||b.id)}</b> <span class="badge">${typ[b.type]||b.type}</span>${b.partagee?' <span class="badge">partagée</span>':''}${b.ecriture===false?' <span class="badge">lecture seule</span>':''}${b.erreur?' <span style="color:#b42318">⚠ '+esc(b.erreur)+'</span>':''} ${b.type==='imap'?'<a href="#" data-b="'+esc(b.id)+'">modifier</a>':''}</div>`).join('');
   $('r-boites').querySelectorAll('a[data-b]').forEach(a=>a.onclick=e=>{e.preventDefault();ouvrirBoite(boites.sources.find(b=>b.id===a.dataset.b));});}
@@ -4882,7 +4936,7 @@ def _phrase_groupe(rows):
 _CASES_TOPO = ("maintenant", "cette_semaine", "ce_mois")
 
 
-def elements_topo(cx, cfg):
+def elements_topo(cx, cfg, boite=None, urgences=False):
     """Matière du topo, IDENTIQUE pour la rédaction par l'IA et pour le gabarit local.
 
     - messages non traités de la fenêtre récente (topo_fenetre_jours), plus ceux, plus
@@ -4891,7 +4945,9 @@ def elements_topo(cx, cfg):
       puis échéance, puis le plus récent ;
     - événements d'aujourd'hui et de demain (extension 'evenement'), quel que soit
       l'âge du mail qui les annonçait ;
-    - jamais les messages suspects ni la masse non importante.
+    - jamais les messages suspects ni la masse non importante ;
+    - 'boite' : une seule boîte (1.33) ; 'urgences' : seulement la case MAINTENANT (et
+      l'agenda), toutes boîtes confondues, chaque message avec sa boîte.
     """
     maintenant = datetime.now()
     auj = maintenant.strftime("%Y-%m-%d")
@@ -4902,14 +4958,16 @@ def elements_topo(cx, cfg):
     cols = ["message_id", "de_adresse", "sujet", "date_mail", "ia_source", "ia_urgence",
             "ia_echeance", "ia_action", "ia_tache", "ia_resume", "ia_justification",
             "ia_question", "ia_categorie", "ia_extensions", "urgence", "pour_moi",
-            "important", "suspect", "expediteur_humain", "bulk"]
+            "important", "suspect", "expediteur_humain", "bulk", "boite"]
     base = ("SELECT " + ", ".join(cols) + " FROM messages WHERE etat IS NULL "
-            "AND categorie IS NOT NULL AND NOT " + _SQL_MASSE)
+            "AND categorie IS NOT NULL AND NOT " + _SQL_MASSE
+            + (" AND boite = ?" if boite else ""))
+    noms_boites = {s_["id"]: s_["nom"] or s_["id"] for s_ in sources_config(cfg)}
     rows = cx.execute(
         base + " AND (date_mail >= ? OR (NOT " + _SQL_A_FROID + " AND ((ia_echeance IS NOT NULL "
                "AND ia_echeance != 'aucune' AND ia_echeance >= ?) OR ia_extensions LIKE ? "
                "OR ia_extensions LIKE ?))) ORDER BY date_mail DESC",
-        (plancher, ech_min, f'%"date": "{auj}"%', f'%"date": "{demain}"%')).fetchall()
+        ((boite,) if boite else ()) + (plancher, ech_min, f'%"date": "{auj}"%', f'%"date": "{demain}"%')).fetchall()
 
     elements, evenements, n_susp = [], [], 0
     envois = index_envoyes(cx)                     # tu as répondu ensuite → réglé
@@ -4933,6 +4991,7 @@ def elements_topo(cx, cfg):
             "echeance": ech, "retard": bool(ech and ech < auj),
             "pour_moi": m["pour_moi"], "concerne": ext.get("concerne"),
             "case": case_du_jour(m, auj),
+            "boite": noms_boites.get(m["boite"]) if m["boite"] else None,
         }
         ev = ext.get("evenement")
         if isinstance(ev, dict) and ev.get("date") in (auj, demain) and not ev.get("annule"):
@@ -4958,6 +5017,8 @@ def elements_topo(cx, cfg):
             if NIVEAU_RANG.get(e["urgence"], 2) > NIVEAU_RANG["haute"]:
                 e["urgence"] = "haute"        # quelqu'un t'attend : jamais « sans urgence »
         recent = (m["date_mail"] or "") >= plancher
+        if urgences and e["case"] != "maintenant":
+            continue
         if e["case"] in _CASES_TOPO and (recent or (ech and ech >= ech_min)):
             elements.append(e)
 
@@ -4976,16 +5037,20 @@ def elements_topo(cx, cfg):
     anciens = cx.execute(
         "SELECT COUNT(*) FROM messages WHERE etat IS NULL AND date_mail < ? "
         "AND COALESCE(suspect,0)=0 AND ia_source IS NOT NULL AND ia_source != 'erreur' "
-        "AND ia_action=1 AND ia_urgence IN ('critique','haute','normale')",
-        (plancher,)).fetchone()[0]
+        "AND ia_action=1 AND ia_urgence IN ('critique','haute','normale')"
+        + (" AND boite = ?" if boite else ""),
+        (plancher,) + ((boite,) if boite else ())).fetchone()[0]
     compte = {c: sum(1 for e in elements if e["case"] == c) for c in _CASES_TOPO}
     souffrance = demandes_clients(cx, DEMANDES_FENETRE_JOURS, idx=envois)["souffrance"]
     plus = souffrance[0] if souffrance else None
     demandes = {"nombre": len(souffrance), "nom": plus["nom"] if plus else None,
                 "sujet": plus["sujet"] if plus else None,
                 "jours": int(plus["attente_heures"] // 24) if plus else None}
+    plusieurs = len({e["boite"] for e in elements if e.get("boite")}) > 1
     return {"elements": elements, "evenements": evenements, "compte": compte,
-            "suspects": n_susp, "anciens": anciens, "aujourdhui": auj, "demandes": demandes}
+            "suspects": n_susp, "anciens": anciens if not urgences else 0, "aujourdhui": auj,
+            "demandes": demandes, "plusieurs_boites": plusieurs,
+            "boite": noms_boites.get(boite) if boite else None, "urgences": urgences}
 
 
 def _heure_dite(hhmm):
@@ -5002,17 +5067,18 @@ def script_topo_gabarit(t, par_case=5):
     ordre, phrases construites par gabarit. Renvoie (court, complet)."""
     c = t["compte"]
     n_now, n_week, n_month = c["maintenant"], c["cette_semaine"], c["ce_mois"]
+    bonjour = ("Bonjour. Les urgences de toutes vos boîtes." if t.get("urgences") else
+               f"Bonjour. Boîte {t['boite']}." if t.get("boite") else "Bonjour.")
     if not (n_now or n_week or n_month):
-        resume = "Bonjour. Rien ne demande votre attention dans les messages récents."
+        resume = f"{bonjour} Rien ne demande votre attention dans les messages récents."
     else:
-        resume = (f"Bonjour. Vous avez {n_now} sujet{'s' if n_now > 1 else ''} à traiter "
+        resume = (f"{bonjour} Vous avez {n_now} sujet{'s' if n_now > 1 else ''} à traiter "
                   f"aujourd'hui, {n_week} pour cette semaine, et {n_month} à ne pas oublier "
                   f"d'ici la fin du mois.")
-        tetes = [e for e in t["elements"] if e["case"] == "maintenant"][:2]
+        # Règle du cuisinier : TOUS les sujets de MAINTENANT, regroupés, en quelques mots.
+        tetes = _groupes_topo([e for e in t["elements"] if e["case"] == "maintenant"])
         if tetes:
-            resume += " En priorité : " + " ; ".join(
-                f"{e['nom']}, {(e['tache'] or e['resume'] or _sujet_court(e['sujet'])).rstrip('.')}"
-                for e in tetes) + "."
+            resume += " À traiter aujourd'hui : " + " ; ".join(_titre_groupe(g) for g in tetes) + "."
     if t["suspects"]:
         n = t["suspects"]
         resume += (f" J'ai mis de côté {n} message{'s' if n > 1 else ''} "
@@ -5038,8 +5104,8 @@ def script_topo_gabarit(t, par_case=5):
                 for e in els]
         groupes = _grouper_fils(rows)     # l'ordre d'entrée (le plus pressant d'abord) est gardé
         lignes.append(intros[case])
-        maxg = max(par_case, 6)
-        for g in groupes[:maxg]:
+        # Moteur 2.6 (règle du cuisinier) : tous les sujets, jamais « et N autres ».
+        for g in groupes:
             gr = g["rows"]
             if len(gr) == 1:
                 e = gr[0][6]
@@ -5049,10 +5115,6 @@ def script_topo_gabarit(t, par_case=5):
                     sans_reponse=e.get("sans_reponse_jours")))
             else:
                 lignes.append(_phrase_groupe(gr))
-        if len(groupes) > maxg:
-            reste = len(groupes) - maxg
-            lignes.append(f"Et {reste} autre sujet{'s' if reste > 1 else ''}, "
-                          f"à voir dans le cockpit.")
         lignes.append("")
     if t["anciens"]:
         n = t["anciens"]
@@ -5063,9 +5125,50 @@ def script_topo_gabarit(t, par_case=5):
     return resume, "\n".join(lignes).strip()
 
 
-def entree_topo_ia(t):
-    """Message envoyé à l'IA pour rédiger le topo (format décrit dans moteur/README.md)."""
-    lim = int(PARAMS.get("topo_elements_max", 40))
+def _groupes_topo(els):
+    """Éléments du topo regroupés par affaire (même règle que le gabarit), ordre gardé."""
+    rows = [(e["de"], e["tache"], e["resume"], e["echeance"], e["date"], e["sujet"], e) for e in els]
+    return [[r[6] for r in g["rows"]] for g in _grouper_fils(rows)]
+
+
+def _titre_groupe(g):
+    e = g[0]
+    quoi = (e["tache"] or e["resume"] or _sujet_court(e["sujet"]) or "un message").rstrip(".")
+    if len(g) == 1:
+        return f"{e['nom']}, {quoi}"
+    noms = []
+    for x in g:
+        if x["nom"] not in noms:
+            noms.append(x["nom"])
+    qui = noms[0] if len(noms) == 1 else ", ".join(noms[:-1]) + " et " + noms[-1]
+    return f"{len(g)} messages de {qui} sur « {_sujet_court(e['sujet'])} »"
+
+
+def phrases_topo(els):
+    """Phrases du gabarit pour des éléments (messages oubliés par l'IA, 2.6)."""
+    out = []
+    for g in _groupes_topo(els):
+        if len(g) == 1:
+            e = g[0]
+            out.append(_phrase_message(e["de"], e["tache"], e["resume"], e["echeance"], e["date"],
+                                       sujet=e["sujet"], sans_reponse=e.get("sans_reponse_jours")))
+        else:
+            out.append(_phrase_groupe([(e["de"], e["tache"], e["resume"], e["echeance"], e["date"],
+                                        e["sujet"], e) for e in g]))
+    return out
+
+
+def parties_topo(t):
+    """Parties d'au plus topo_messages_par_appel messages (moteur 2.6) : [(début, éléments)]."""
+    n = max(1, int(PARAMS.get("topo_messages_par_appel", 60)))
+    els = t["elements"]
+    return [(i, els[i:i + n]) for i in range(0, len(els), n)] or [(0, [])]
+
+
+def entree_topo_ia(t, debut=0, elements=None, k=1, n=1):
+    """Message envoyé à l'IA pour rédiger le topo (format décrit dans moteur/README.md).
+    Sans partie précisée : toute la matière (moteur 2.6 : aucun plafond)."""
+    elements = t["elements"] if elements is None else elements
     L = ["DATE DU JOUR : " + _date_du_jour_txt(t["aujourdhui"]), "",
          "ÉVÉNEMENTS D'AUJOURD'HUI ET DE DEMAIN :"]
     if t["evenements"]:
@@ -5075,10 +5178,12 @@ def entree_topo_ia(t):
                      + f" — annoncé par {ev['nom']}")
     else:
         L.append("(aucun)")
+    if n > 1:
+        L += ["", f"PARTIE {k} SUR {n}"]
     L += ["", "MESSAGES À TRAITER, du plus pressant au moins pressant :"]
     titres = {"maintenant": "MAINTENANT", "cette_semaine": "CETTE SEMAINE", "ce_mois": "CE MOIS"}
-    montres, case_courante = 0, None
-    for e in t["elements"][:lim]:
+    montres, case_courante = debut, None
+    for e in elements:
         if e["case"] != case_courante:
             case_courante = e["case"]
             L.append(f"[{titres[case_courante]}]")
@@ -5088,6 +5193,8 @@ def entree_topo_ia(t):
             qui += ", action attendue de quelqu'un d'autre"
         L.append(f"{montres}. De : {e['nom']} — reçu {_recu_parle(e['date']) or '?'} — "
                  f"urgence {e['urgence']} — {qui}")
+        if t.get("plusieurs_boites") and e.get("boite"):
+            L.append(f"   Boîte : {e['boite']}")
         L.append(f"   Objet : {_sujet_court(e['sujet'])}")
         if e["tache"]:
             L.append(f"   Tâche : {e['tache']}")
@@ -5105,12 +5212,12 @@ def entree_topo_ia(t):
             L.append(f"   Sans réponse de ta part depuis {e['sans_reponse_jours']} jour(s) (dossier Envoyés)")
         if not e["juge"]:
             L.append("   (pas encore jugé par l'IA : classé par les règles, seul l'objet est connu)")
-    if not montres:
+    if montres == debut:
         L.append("(aucun)")
     c = t["compte"]
     L += ["", f"CHIFFRES : {c['maintenant']} à traiter maintenant, {c['cette_semaine']} cette "
-              f"semaine, {c['ce_mois']} ce mois ; {max(0, len(t['elements']) - montres)} non "
-              f"détaillés ci-dessus ; {t['suspects']} message(s) suspect(s) mis de côté ; "
+              f"semaine, {c['ce_mois']} ce mois ; {len(t['elements'])} message(s) en tout dans "
+              f"ce topo ; {t['suspects']} message(s) suspect(s) mis de côté ; "
               f"{t['anciens']} sujet(s) plus ancien(s) encore ouvert(s)."]
     return "\n".join(L)
 
@@ -5140,8 +5247,28 @@ def rediger_topo_ia(cfg, t, cx=None):
     gabarit = _charger_gabarit(cfg, "topo.txt")
     if not gabarit:
         return None
-    systeme = _rendre_gabarit(gabarit, {"utilisateur": _utilisateur_txt(cfg)})
-    entree = entree_topo_ia(t)
+    utilisateur = _utilisateur_txt(cfg, t.get("boite_id")) if t.get("boite_id") else _utilisateur_txt(cfg)
+    systeme = _rendre_gabarit(gabarit, {"utilisateur": utilisateur})
+    parts = parties_topo(t)
+    courts, complets = [], []
+    for k, (debut, els) in enumerate(parts, 1):
+        r = _partie_topo_ia(cfg, cfg_ia, systeme, t, debut, els, k, len(parts), cx)
+        if r is None:
+            return None
+        courts.append(r[0])
+        complets.append(r[1])
+    court, complet = courts[0], "\n\n".join(x for x in complets if x)
+    if t["suspects"] and "suspect" not in complet.lower():
+        n = t["suspects"]
+        complet += (f"\n\nJ'ai aussi mis de côté {n} message{'s' if n > 1 else ''} "
+                    f"suspect{'s' if n > 1 else ''}, à vérifier.")
+    return court, complet
+
+
+def _partie_topo_ia(cfg, cfg_ia, systeme, t, debut, els, k, n, cx):
+    """Une partie du topo (2.6) : appel IA, contrôles, et tout message absent de « cites »
+    ajouté par le compagnon (« Et aussi : … ») — rien ne se perd. Mis en cache."""
+    entree = entree_topo_ia(t, debut, els, k, n)
     cle = hashlib.sha256((systeme + "\x00" + entree).encode("utf-8")).hexdigest()
     if cx is not None:
         r = cx.execute("SELECT court, complet FROM topo_cache WHERE cle=?", (cle,)).fetchone()
@@ -5152,17 +5279,19 @@ def rediger_topo_ia(cfg, t, cx=None):
             cfg_ia, systeme, entree, modele=cfg_ia.get("modele_topo") or None, temperature=0.3))
         court = _nettoyer_parle(res.get("court") if isinstance(res, dict) else "")
         complet = _nettoyer_parle(res.get("complet") if isinstance(res, dict) else "")
+        cites = res.get("cites") if isinstance(res, dict) else None
+        cites = {int(x) for x in cites if str(x).strip().lstrip("-").isdigit()} if isinstance(cites, list) else set()
     except Exception as e:
         print(f"[{NOM}] topo IA indisponible ({e}) : gabarit local.", file=sys.stderr)
         return None
-    if not (20 <= len(court) <= 1200 and 40 <= len(complet) <= 6000):
-        print(f"[{NOM}] topo IA hors gabarit (longueurs {len(court)}/{len(complet)}) : "
-              f"gabarit local.", file=sys.stderr)
+    max_complet = max(6000, 200 * len(els))
+    if len(court) > 1200 or (k == 1 and len(court) < 20) or not (40 <= len(complet) <= max_complet):
+        print(f"[{NOM}] topo IA hors gabarit (partie {k}/{n}, longueurs {len(court)}/"
+              f"{len(complet)}) : gabarit local.", file=sys.stderr)
         return None
-    if t["suspects"] and "suspect" not in complet.lower():
-        n = t["suspects"]
-        complet += (f"\n\nJ'ai aussi mis de côté {n} message{'s' if n > 1 else ''} "
-                    f"suspect{'s' if n > 1 else ''}, à vérifier.")
+    oublies = [e for i, e in enumerate(els) if (debut + i + 1) not in cites]
+    if oublies:
+        complet += "\n\nEt aussi : " + " ".join(phrases_topo(oublies))
     if cx is not None:
         # Le cache évite de repayer l'IA ; s'il ne peut pas s'écrire (base occupée par
         # une relève), le topo est quand même rendu.
@@ -5181,19 +5310,22 @@ def rediger_topo_ia(cfg, t, cx=None):
     return court, complet
 
 
-def construire_script_topo(cfg, par_case=5, utiliser_ia=True):
-    """Renvoie (résumé 30 s, script complet, source) ; source = 'ia' ou 'gabarit'."""
+def construire_script_topo(cfg, par_case=5, utiliser_ia=True, boite=None, urgences=False):
+    """Renvoie (résumé 30 s, script complet, source) ; source = 'ia' ou 'gabarit'.
+    'boite' : topo d'une seule boîte ; 'urgences' : MAINTENANT de toutes les boîtes (1.33)."""
     charger_moteur(cfg)
     cx = connexion(cfg["base_sqlite"])
     _assurer_colonnes(cx)
     try:
-        t = elements_topo(cx, cfg)
+        t = elements_topo(cx, cfg, boite=boite, urgences=urgences)
+        t["boite_id"] = boite
+        demandes = None if boite else t.get("demandes")    # boîte par boîte : pas répété
         if utiliser_ia:
             redige = rediger_topo_ia(cfg, t, cx)
             if redige:
-                return (*ajouter_demandes_en_souffrance(redige[0], redige[1], t.get("demandes")), "ia")
+                return (*ajouter_demandes_en_souffrance(redige[0], redige[1], demandes), "ia")
         court, complet = script_topo_gabarit(t, par_case)
-        return (*ajouter_demandes_en_souffrance(court, complet, t.get("demandes")), "gabarit")
+        return (*ajouter_demandes_en_souffrance(court, complet, demandes), "gabarit")
     finally:
         cx.close()
 
@@ -5309,7 +5441,8 @@ def generer_audio(texte, cfg, sortie):
 def cmd_topo_audio(args):
     cfg = charger_config(args.config)
     court, complet, source = construire_script_topo(
-        cfg, args.par_case, utiliser_ia=not getattr(args, "sans_ia", False))
+        cfg, args.par_case, utiliser_ia=not getattr(args, "sans_ia", False),
+        boite=getattr(args, "boite", None), urgences=bool(getattr(args, "urgences", False)))
     print(f"[{NOM}] topo " + ("rédigé par l'IA" if source == "ia" else "construit par gabarit local"))
     print("=== Topo (30 secondes) ===\n" + court + "\n")
     print("=== Script complet ===\n" + complet + "\n")
@@ -5627,6 +5760,8 @@ def main(argv=None):
     s.add_argument("--sortie", default=None, help="chemin du fichier audio")
     s.add_argument("--sans-ia", action="store_true", dest="sans_ia",
                    help="ne pas faire rédiger le topo par l'IA (gabarit local, sans coût)")
+    s.add_argument("--boite", help="topo d'une seule boîte (id de « sources »)")
+    s.add_argument("--urgences", action="store_true", help="urgences de toutes les boîtes")
     s.set_defaults(func=cmd_topo_audio)
 
     s = sub.add_parser("suggerer-adresses", help="propose tes adresses pour 'mes_adresses'")

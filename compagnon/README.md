@@ -228,6 +228,21 @@ Table `messages` : `message_id` (clé), `de_adresse`, `destinataires`, `copies`,
 Tests : `python3 -I compagnon/tests/test_pertinence.py` et
 `python3 -I moteur/tests/run_conformance.py`.
 
+## Nouveautés 1.33 — moteur 2.6 : topo exhaustif (« règle du cuisinier »), un topo par boîte
+
+- **Rien ne se perd** : chaque message à traiter est annoncé dans le topo, au moins dans un
+  regroupement qui dit combien et de qui (« dix certificats médicaux, de huit employeurs »).
+  Plus de plafond de 40 messages ni de limite de 350 mots : si tout est urgent, le topo est
+  long. Au-delà de 60 messages, l'IA rédige en plusieurs parties, mises bout à bout.
+- L'IA rend la liste des messages annoncés ; **tout message oublié est ajouté** par le
+  compagnon (« Et aussi : … »). Le gabarit local (sans IA) cite lui aussi tous les sujets ;
+  le résumé court nomme toutes les urgences du jour.
+- **Un topo par boîte** (à côté de 🔊, dès deux boîtes) : *Toutes les boîtes, l'une après
+  l'autre* (un audio par boîte, enchaînés, ⏮ ⏭, durée qui s'additionne), *Urgences de
+  toutes les boîtes* (case « maintenant » de toutes les boîtes, chaque message avec sa
+  boîte), ou une seule boîte. Chaque boîte est décrite à l'IA avec sa propre description.
+- `topo-audio --boite <id>` / `--urgences` en ligne de commande.
+
 ## Nouveautés 1.32 — moteur 2.5 : dossiers de rangement (boîtes IMAP)
 
 - Par boîte IMAP, **dossiers de rangement** décrits en langage naturel (⚙ Réglages →
