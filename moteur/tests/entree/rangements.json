@@ -1,0 +1,204 @@
+{
+  "_commentaire": "Vecteurs communs (moteur 2.5) de la variable 'rangements' (rangements_max = 20, rangement_description_max = 200) — règle : regles.json → parametres._rangements_regle. Attendus vérifiés à la main.",
+  "cas": [
+    {
+      "cas": "aucun dossier",
+      "entree": [],
+      "attendu": ""
+    },
+    {
+      "cas": "un dossier",
+      "entree": [
+        {
+          "description": "Factures de fournisseurs (achats, notes de crédit)",
+          "dossier": "Compta/Factures"
+        }
+      ],
+      "attendu": "- compta_factures : Factures de fournisseurs (achats, notes de crédit)"
+    },
+    {
+      "cas": "accents, espaces et point final",
+      "entree": [
+        {
+          "description": "  Plaintes   de clients\nsur un chantier.  ",
+          "dossier": "Clients/Réclamations 2026"
+        }
+      ],
+      "attendu": "- clients_reclamations_2026 : Plaintes de clients sur un chantier"
+    },
+    {
+      "cas": "séparateur IMAP point et ponctuation",
+      "entree": [
+        {
+          "description": "Offres de fournisseurs",
+          "dossier": "INBOX.Fournisseurs.Offres (2026)"
+        }
+      ],
+      "attendu": "- inbox_fournisseurs_offres_2026 : Offres de fournisseurs"
+    },
+    {
+      "cas": "doublons",
+      "entree": [
+        {
+          "description": "Factures",
+          "dossier": "Compta/Factures"
+        },
+        {
+          "description": "Notes de crédit",
+          "dossier": "compta-factures"
+        },
+        {
+          "description": "Avoirs",
+          "dossier": "COMPTA FACTURES"
+        }
+      ],
+      "attendu": "- compta_factures : Factures\n- compta_factures_2 : Notes de crédit\n- compta_factures_3 : Avoirs"
+    },
+    {
+      "cas": "entrées incomplètes ignorées",
+      "entree": [
+        {
+          "description": "",
+          "dossier": "Vide"
+        },
+        {
+          "description": "Sans dossier",
+          "dossier": "  "
+        },
+        {
+          "description": "Formations",
+          "dossier": "Formations"
+        }
+      ],
+      "attendu": "- formations : Formations"
+    },
+    {
+      "cas": "chemin sans lettre ni chiffre",
+      "entree": [
+        {
+          "description": "Divers",
+          "dossier": "***"
+        }
+      ],
+      "attendu": "- dossier : Divers"
+    },
+    {
+      "cas": "code coupé à 40 et doublon",
+      "entree": [
+        {
+          "description": "Courrier officiel",
+          "dossier": "Administration générale/Documents officiels reçus"
+        },
+        {
+          "description": "Copies",
+          "dossier": "Administration générale/Documents officiels reçus"
+        }
+      ],
+      "attendu": "- administration_generale_documents_offici : Courrier officiel\n- administration_generale_documents_offi_2 : Copies"
+    },
+    {
+      "cas": "description coupée à 200",
+      "entree": [
+        {
+          "description": "Demandes de prix très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très détaillées.",
+          "dossier": "Prix"
+        }
+      ],
+      "attendu": "- prix : Demandes de prix très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très très trè"
+    },
+    {
+      "cas": "au plus 20 dossiers",
+      "entree": [
+        {
+          "description": "Sujet 1",
+          "dossier": "D1"
+        },
+        {
+          "description": "Sujet 2",
+          "dossier": "D2"
+        },
+        {
+          "description": "Sujet 3",
+          "dossier": "D3"
+        },
+        {
+          "description": "Sujet 4",
+          "dossier": "D4"
+        },
+        {
+          "description": "Sujet 5",
+          "dossier": "D5"
+        },
+        {
+          "description": "Sujet 6",
+          "dossier": "D6"
+        },
+        {
+          "description": "Sujet 7",
+          "dossier": "D7"
+        },
+        {
+          "description": "Sujet 8",
+          "dossier": "D8"
+        },
+        {
+          "description": "Sujet 9",
+          "dossier": "D9"
+        },
+        {
+          "description": "Sujet 10",
+          "dossier": "D10"
+        },
+        {
+          "description": "Sujet 11",
+          "dossier": "D11"
+        },
+        {
+          "description": "Sujet 12",
+          "dossier": "D12"
+        },
+        {
+          "description": "Sujet 13",
+          "dossier": "D13"
+        },
+        {
+          "description": "Sujet 14",
+          "dossier": "D14"
+        },
+        {
+          "description": "Sujet 15",
+          "dossier": "D15"
+        },
+        {
+          "description": "Sujet 16",
+          "dossier": "D16"
+        },
+        {
+          "description": "Sujet 17",
+          "dossier": "D17"
+        },
+        {
+          "description": "Sujet 18",
+          "dossier": "D18"
+        },
+        {
+          "description": "Sujet 19",
+          "dossier": "D19"
+        },
+        {
+          "description": "Sujet 20",
+          "dossier": "D20"
+        },
+        {
+          "description": "Sujet 21",
+          "dossier": "D21"
+        },
+        {
+          "description": "Sujet 22",
+          "dossier": "D22"
+        }
+      ],
+      "attendu": "- d1 : Sujet 1\n- d2 : Sujet 2\n- d3 : Sujet 3\n- d4 : Sujet 4\n- d5 : Sujet 5\n- d6 : Sujet 6\n- d7 : Sujet 7\n- d8 : Sujet 8\n- d9 : Sujet 9\n- d10 : Sujet 10\n- d11 : Sujet 11\n- d12 : Sujet 12\n- d13 : Sujet 13\n- d14 : Sujet 14\n- d15 : Sujet 15\n- d16 : Sujet 16\n- d17 : Sujet 17\n- d18 : Sujet 18\n- d19 : Sujet 19\n- d20 : Sujet 20"
+    }
+  ]
+}

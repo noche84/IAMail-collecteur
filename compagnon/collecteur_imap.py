@@ -633,11 +633,14 @@ def appliquer_retour(source, cx, C, cfg):
         par_brut = {d["brut"]: d for d in dossiers}
         boite = str(source.get("id"))
         depuis = (datetime.now(timezone.utc) - timedelta(days=JOURS_RETOUR)).isoformat()
+        # Dossiers de rangement (moteur 2.5) : déplacés d'abord, la référence suit le message.
+        bilan["ranges"] = _appliquer_rangements(M, cx, p, boite, dossiers, capacites)
         rows = cx.execute(
             "SELECT message_id, source_ref, etat, tb_sync, spam FROM messages "
             "WHERE source_type=? AND boite=? AND source_ref IS NOT NULL "
             "AND (date_mail >= ? OR COALESCE(etat,'') != COALESCE(tb_sync,'') "
             "OR spam IN ('a_deplacer','a_restaurer'))", (SOURCE_TYPE, boite, depuis)).fetchall()
+
         groupes = {}
         for mid, r, etat, tb, spam in rows:
             lr = lire_ref(r)
@@ -720,6 +723,51 @@ def appliquer_retour(source, cx, C, cfg):
         raise ImapErreur(ERREURS[p["id"]]) from None
     finally:
         _fermer(M)
+
+
+def _chemin(dossiers, nom):
+    """Dossier existant donné par son nom lisible ou brut (casse ignorée) ; None sinon. Pur."""
+    n = str(nom or "").strip().lower()
+    return next((d for d in dossiers if d["nom"].lower() == n or d["brut"].lower() == n), None)
+
+
+def _appliquer_rangements(M, cx, p, boite, dossiers, capacites):
+    """Rangement → MOVE vers le dossier configuré ; « Remettre en boîte de réception » →
+    MOVE retour. La référence (dossier, UID) est relue par Message-ID dans le dossier
+    d'arrivée : « Traité », lu / non lu continuent de suivre le message. Jamais de
+    suppression ; sans MOVE, rien n'est rangé (echec)."""
+    faits = 0
+    lignes = cx.execute("SELECT message_id, source_ref, rangement, rangement_vers FROM messages "
+                        "WHERE source_type=? AND boite=? AND rangement IN ('a_ranger','a_remettre')",
+                        (SOURCE_TYPE, boite)).fetchall()
+    inbox = dossiers_a_relever(dossiers, [])[0]
+    for mid, r, etat_r, vers in lignes:
+        lr = lire_ref(r)
+        origine = _chemin(dossiers, lr[1]) if lr else None
+        cible = _chemin(dossiers, vers) if etat_r == "a_ranger" else inbox
+        if "MOVE" not in capacites or not origine or not cible:
+            raison = ("le serveur ne sait pas déplacer (MOVE)" if "MOVE" not in capacites
+                      else f"dossier introuvable : {vers}" if not cible else "message introuvable")
+            cx.execute("UPDATE messages SET rangement='echec', rangement_vers=? WHERE message_id=?",
+                       ((vers or "") + " — " + raison, mid))
+            continue
+        _examiner(M, origine, ecrire=True)
+        uid = _uid_par_message_id(M, mid) or (lr[3] if lr else None)
+        if uid is None or not _deplacer(M, uid, cible["brut"], capacites):
+            cx.execute("UPDATE messages SET rangement='echec' WHERE message_id=?", (mid,))
+            continue
+        uv = _examiner(M, cible)
+        nouveau = _uid_par_message_id(M, mid)
+        ref_neuve = ref(p["identifiant"], cible["brut"], uv, nouveau) if nouveau else None
+        if etat_r == "a_ranger":
+            cx.execute("UPDATE messages SET rangement='range', rangement_vers=?, source_ref=? "
+                       "WHERE message_id=?", (cible["nom"], ref_neuve, mid))
+        else:
+            cx.execute("UPDATE messages SET rangement='remis', source_ref=? WHERE message_id=?",
+                       (ref_neuve, mid))
+        faits += 1
+    cx.commit()
+    return faits
 
 
 def uidnext(source):
